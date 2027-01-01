@@ -13,6 +13,8 @@ PreToolUse hook（matcher: Write|Edit|NotebookEdit），只约束 subagent，不
 
 边界：Bash 里的重定向、sed -i、cp 等不经过本 hook。隔离模式下内核合并成果时会按 files_scope
 复核全部改动（scripts/dag.py）；office 没有这道复核，需要硬隔离的 agent 请不要授予 Bash 工具。
+agent 再派的 agent 带的是它自己的身份，本 hook 认不出它在替谁做事：派之前由 task-lifecycle.py 把关，
+但带 `context: fork` 的 skill 另起的 agent 不经过那里。
 """
 import json
 import os

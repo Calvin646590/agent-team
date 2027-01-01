@@ -210,7 +210,7 @@ class Project:
     def assigned(self, owner, agent_id):
         """这个 agent 可能在做的任务：归它、没被别的 agent 认领、在它启动之前就开始了。
 
-        最后一条排除 retry 之前就在运行的旧 agent；没登记启动时间时不按时间排除。
+        最后一条排除 retry 之前就在运行的旧 agent，以及帮手（登记的时间为空）；没登记的不按时间排除。
         """
         born = self.run.get("agents", {}).get(agent_id, {}).get("at", "9")
         return [t for t in self.with_status("in_progress")
@@ -461,8 +461,11 @@ def advance(p):
             result["warning"] = (f"{'、'.join(missed)} 之前给过参数但没有派发记录。如果你已经派发过，"
                                  "说明插件的 hook 没有运行，先停下告诉用户")
     elif running:
-        result.update(action="wait", running=[t.id for t in running],
-                      hint="等完成通知，不要轮询。agent 已结束却还在这里 → fail <id> <原因>；会话重启过 → retry <id>")
+        silent = [t.id for t in running if p.run.get("agents", {}).get(t.text("agent"), {}).get("waiting")]
+        result.update(action="wait", running=[t.id for t in running], hint=(
+            f"{'、'.join(silent)} 的 agent 停下了但没给结果：它启动的后台命令还在跑就继续等，跑完会唤醒它；没有就运行 "
+            "fail <id> <原因>。" if silent else "") +
+            "等完成通知，不要轮询。agent 已结束却还在这里 → fail <id> <原因>；会话重启过 → retry <id>")
     elif len(p.with_status(*SETTLED)) < len(p.tasks):
         result.update(action="escalate", blocked=[t.id for t in p.with_status("pending")],
                       failed=[{"id": t.id, "owner": t.owner, "attempts": t.attempts, "error": t.text("last_error")}

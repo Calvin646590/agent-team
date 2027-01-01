@@ -15,6 +15,7 @@
 
 **边界**：写入守卫和快照只覆盖 `Write` / `Edit` / `NotebookEdit`，agent 用 `Bash` 写文件（`>`、`sed -i`、`cp`）不经过它们。
 git-worktree 隔离下，合并前会按 git 里的真实改动复核，越界的不会合并；office 直接写主工作区，没有这道复核。需要硬隔离的 agent，请在其 `tools` 中去掉 `Bash`。
+agent 执行任务时不能再派会写文件的 agent（git-worktree 除外，帮手也被关在同一个 worktree 里）；但带 `context: fork` 的 skill 会另起 agent，守卫管不到它。
 
 以上都有自动测试，见 [agent-team-dev](https://github.com/Calvin646590/agent-team-dev) 仓库的 `pressure-test/verify/run-all.sh`（退出码 0 才算数）。
 
@@ -188,7 +189,7 @@ development 项目开始前请先提交或 stash 手头的改动：agent 在独�
 
 ## 失败处理
 
-产出不存在或没有改动、越出写入范围、与并行任务冲突、agent 没能启动或中途出错，都算一次失败。内核带着原因重派，次数用尽后交给你决定：
+产出不存在或没有改动、越出写入范围、与并行任务冲突、agent 没能启动、中途出错或始终没给出结果，都算一次失败。内核带着原因重派，次数用尽后交给你决定：
 
 | 选项 | 行为 |
 |------|------|
