@@ -1,7 +1,26 @@
 {
-  "description": "agent-team hooks（真实代码强制层，非 prompt 指令）：(1) strict files-scope 守卫；(2) office 写前快照；(3) directory-fork 运行时证据；(4) git-worktree 运行时证据",
+  "description": "agent-team hooks（代码强制层）：派发守卫、worktree 同步、结果回收与失败登记；写入前的 office 快照与写入范围守卫；写入成功后的隔离留痕",
   "hooks": {
     "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "if": "Bash(python3 *scripts/dag.py*)",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/task-lifecycle.py\""
+          }
+        ]
+      },
+      {
+        "matcher": "Agent|Task",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/task-lifecycle.py\""
+          }
+        ]
+      },
       {
         "matcher": "Write|Edit|NotebookEdit",
         "hooks": [
@@ -11,15 +30,74 @@
           },
           {
             "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/files-scope-guard.py\""
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Agent|Task",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/task-lifecycle.py\""
+          }
+        ]
+      },
+      {
+        "matcher": "Write|Edit|NotebookEdit",
+        "hooks": [
+          {
+            "type": "command",
             "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/fork-evidence-guard.py\""
           },
           {
             "type": "command",
             "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/worktree-evidence-guard.py\""
-          },
+          }
+        ]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "matcher": "Agent|Task",
+        "hooks": [
           {
             "type": "command",
-            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/files-scope-guard.py\""
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/task-lifecycle.py\""
+          }
+        ]
+      }
+    ],
+    "SubagentStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/task-lifecycle.py\"",
+            "timeout": 600
+          }
+        ]
+      }
+    ],
+    "SubagentStop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/task-lifecycle.py\"",
+            "timeout": 600
+          }
+        ]
+      }
+    ],
+    "StopFailure": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/task-lifecycle.py\""
           }
         ]
       }

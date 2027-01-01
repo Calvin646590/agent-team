@@ -1,7 +1,7 @@
 {
   "name": "agent-team",
-  "version": "0.1.15",
-  "description": "通用、配置驱动的 agent 团队：主会话扮演 Coordinator/Scheduler/Mediator（skill），动态调度项目级 .claude/agents/ 业务 subagent。支持 development/content/research/office 四种场景，DAG 依赖调度 + 失败重试 + PublishCandidate 审核流。office 写前快照由真实 PreToolUse hook 强制（非 prompt 指令）。",
+  "version": "0.2.0",
+  "description": "通用、配置驱动的 agent 团队：主会话拆任务、派项目级 .claude/agents/ 业务 agent，依赖、并发、重试、隔离、核验与合并由代码内核决定，你审核后才生效。支持 development/content/research/office 四种场景。",
   "author": {
     "name": "agent-team",
     "email": "lzc900619@gmail.com"

@@ -1,0 +1,14 @@
+{
+  "name": "agent-team",
+  "description": "agent-team 插件的安装源",
+  "owner": {
+    "name": "Calvin646590"
+  },
+  "plugins": [
+    {
+      "name": "agent-team",
+      "source": "./",
+      "description": "通用、配置驱动的 agent 团队：按依赖并发、隔离、核验，你审核后才生效"
+    }
+  ]
+}

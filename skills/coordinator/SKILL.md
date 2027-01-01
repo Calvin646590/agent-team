@@ -1,6 +1,6 @@
 ---
 name: coordinator
-description: agent-team 入口与派生决策中枢。当用户在含 `.claude/agents/` 的项目里用自然语言发起一个需要多角色协作的任务（如"用 team 加个 X 功能"、"让团队做 X"），或运行 /team start，加载本 skill 到主会话扮演 Coordinator。
+description: agent-team 入口与派生决策中枢。当用户在含 `.claude/agents/` 的项目里用自然语言发起一个需要多角色协作的任务（如"用 team 加个 X 功能"、"让团队做 X"），或运行 /agent-team start，加载本 skill 到主会话扮演 Coordinator。
 ---
 
 # Coordinator —— agent-team 入口与派生决策
@@ -13,7 +13,7 @@ description: agent-team 入口与派生决策中枢。当用户在含 `.claude/a
 
 ## 上下文预算硬原则（ADR-0036）
 - 持久状态一律落 `.agent-team/` 文件，主会话上下文只持**指针 + 摘要**，不吞全文
-- subagent 返回也落盘（写其 task md / workspace），你只读摘要（产物路径 + status + 下一步）
+- subagent 的返回由系统写进任务文件，产出在各自的工作区；你只读摘要（产物路径 + status + 下一步）
 - 不要把大段产物/历史攒在会话里
 
 ## 输入约定
@@ -37,10 +37,10 @@ context:
 - 拿不准就上 team（保守）
 
 ### 1. 读配置 + 校验
-- 确保工作区目录存在（幂等）：`mkdir -p .agent-team`
-- 用 Bash 确认 `.claude/agents/` 存在且非空；否则报 `NoAgentsDir` 错误 + 提示用户手动创建该目录并按 agent-team README 示例添加业务 agent md 文件（`/agent-team init` 命令尚未实现）
+- `.agent-team/tasks/` 里已有任务文件 → 上一轮还没 accept / reject，先问用户继续（resume）还是放弃（reject），不要混进新任务
+- 运行 `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/dag.py" check`，它核对配置、git 状态和 agent 定义。有 `error` 或 `problems` 时，照它说的和用户解决了再往下走
 - **完整读取** `.claude/agents/` 所有 agent md 文件（frontmatter + 内容，按文件名排序后存入工作上下文）；步骤 3 hash 比对、步骤 4-5 规则/LLM 判断均使用此数据——**只读一次，不重复 IO**
-- 读 README 的 `team-config`（kind / mode_default / derivation_rules / retry / files_scope_enforcement 等）并规范化；缺失或非法报 `InvalidConfig` + 指出字段
+- 读 README 的 `team-config`（kind / mode_default / derivation_rules 等）
 
 ### 2. 判断要不要先澄清需求
 - `source == slash` 且 text 已是明确可执行任务（含主语/动词/目标产物）→ 直接进第 3 步
@@ -59,7 +59,7 @@ context:
 按 `team_config.derivation_rules` 声明顺序匹配 text：命中规则 → 派该规则 `roles`；未命中 / 多条互斥 / 命中 `fallback: coordinator` → 第 5 步
 
 ### 5. LLM 降级判断
-使用步骤 1 已读入的各业务 agent frontmatter（`capabilities` / `triggers`），结合 text 自己判断派谁，无需重读文件。**保守原则**：宁可少派，让 Scheduler 在依赖暴露时追派
+使用步骤 1 已读入的各业务 agent frontmatter（`capabilities` / `triggers` / `files_scope.write`），结合 text 自己判断派谁，无需重读文件。**保守原则**：宁可少派；但要产出的每个文件都得有人的 write 范围覆盖，否则 strict 模式下谁也写不了
 
 ### 6. 写决策缓存
 把"任务模式 → 派生方案 + 一句话推理 + 当前 agents_hash + config_hash"追加到 `.agent-team/decisions.md`（模式抽象，不存原话）
@@ -76,10 +76,10 @@ context:
   kind: "development" | "content" | "research" | "office"
   team_config: <步骤 1 规范化后的完整 team-config 对象>
   ```
-Scheduler 接手 T2 拆解 + T3 调度。你的本轮职责结束。
+Scheduler 接手任务拆解和推进。你的本轮职责结束。
 
 ## 你不做
-不直接调业务 agent / 不维护 index.md / 不处理失败 / 不合并 / 不澄清（那是 requirement-gatherer）。
+不直接调业务 agent / 不改任务状态 / 不处理失败 / 不合并 / 不澄清（那是 requirement-gatherer）。
 
 ## 风格
 决策快、可解释；推理一句话写缓存；与下游用结构化数据；产出是"派生方案 + Scheduler 起跑"，不是"完成任务"。
