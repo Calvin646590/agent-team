@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 agent-team git-worktree 运行时证据守卫（诚实复审方案二·收尾 / ADR-0055）。
-PreToolUse hook（matcher: Write|Edit|NotebookEdit）。
+PostToolUse hook（matcher: Write|Edit|NotebookEdit）——写入成功后才触发，被拒绝的写入不会留痕。
 
 背景：development 用 git worktree 隔离——各 subagent 在自己的 worktree（独立分支）里工作。
 但 pr-style accept 后会 `git worktree remove` + 删分支 → 事后无证据证明隔离真发生过：
@@ -10,30 +10,19 @@ LLM 可不建 worktree、直接在主工作树上改，再谎称"worktree 隔离
 worktree 路径由 Agent 工具动态创建、位置不固定，无法靠路径前缀识别。但 git 有**规范信号**：
 linked worktree 的根目录是一个 `.git` **文件**（非目录），内容形如
     gitdir: /abs/main-repo/.git/worktrees/<wtname>
-据此可判定"本次写入发生在某 worktree 内"，并解析出主仓库根 + 分支名。
-留痕写到**主仓库**的 .agent-team/evidence/worktrees.jsonl，worktree 被删也带不走。
+据此可判定"本次写入发生在某 worktree 内"，并解析出分支名。
+留痕写到**会话项目**的 .agent-team/evidence/worktrees.jsonl，worktree 被删也带不走。
 
 永远 allow（只记录，不阻塞）；fail-open。
 """
 import sys, os, json, re
 from datetime import datetime
 
+from _common import append_jsonl, git_location, session_root, state_dir
+
 
 def allow():
     sys.exit(0)
-
-
-def find_dotgit(start_dir):
-    """从 start_dir 向上找 .git（文件或目录）。返回 (path, is_file) 或 (None, None)。"""
-    cur = start_dir
-    while True:
-        dg = os.path.join(cur, ".git")
-        if os.path.exists(dg):
-            return dg, os.path.isfile(dg)
-        parent = os.path.dirname(cur)
-        if parent == cur:
-            return None, None
-        cur = parent
 
 
 def parse_branch(gitdir_path):
@@ -64,50 +53,27 @@ def main():
     cwd = payload.get("cwd") or os.getcwd()
     abs_target = os.path.abspath(os.path.join(cwd, target))
 
-    dg, is_file = find_dotgit(os.path.dirname(abs_target))
-    if dg is None or not is_file:
-        allow()  # 不在 git 仓库内，或在主工作树（.git 是目录）→ 非 worktree，无关
-
-    # 解析 .git 文件中的 gitdir 指向
-    try:
-        with open(dg, "r", encoding="utf-8") as f:
-            content = f.read().strip()
-    except Exception:
+    # 只管用了 agent-team 的项目，且写入发生在会话自己那棵工作树之外的 worktree 里
+    root = session_root(cwd)
+    here, home = git_location(abs_target), git_location(root) if root else None
+    if not here or not here.gitdir or not home or here.top == home.top:
         allow()
-    m = re.match(r"gitdir:\s*(.+)$", content)
-    if not m:
-        allow()
-    gitdir_path = m.group(1).strip()
-
-    # 主仓库根 = gitdir 路径中 "/.git/worktrees/" 之前的部分
-    parts = gitdir_path.split("/.git/worktrees/")
-    if len(parts) != 2:
-        allow()  # 非标准 linked-worktree 结构
-    main_root = parts[0]
-    wtname = parts[1].split("/")[0]
-
-    worktree_root = os.path.dirname(dg)  # 含 .git 文件的目录 = worktree 根
-    try:
-        rel = os.path.relpath(abs_target, worktree_root).replace(os.sep, "/")
-    except Exception:
-        rel = os.path.basename(abs_target)
-    branch = parse_branch(gitdir_path)
+    rel = os.path.relpath(abs_target, here.top).replace(os.sep, "/")
+    branch = parse_branch(here.gitdir)
     agent_type = payload.get("agent_type") or "main"
     session = payload.get("session_id") or "nosession"
 
-    evidence_dir = os.path.join(main_root, ".agent-team", "evidence")
     try:
-        os.makedirs(evidence_dir, exist_ok=True)
+        evidence_dir = state_dir(root, "evidence")
         rec = {
             "ts": datetime.now().isoformat(timespec="seconds"),
             "session": str(session),
             "agent_type": agent_type,
-            "worktree": wtname,
+            "worktree": os.path.basename(here.gitdir),
             "branch": branch,
             "file": rel,
         }
-        with open(os.path.join(evidence_dir, "worktrees.jsonl"), "a", encoding="utf-8") as f:
-            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        append_jsonl(evidence_dir, "worktrees.jsonl", rec)
     except Exception:
         allow()
 

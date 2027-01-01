@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 agent-team directory-fork 运行时证据守卫（诚实复审方案二 / ADR-0054）。
-PreToolUse hook（matcher: Write|Edit|NotebookEdit）。
+PostToolUse hook（matcher: Write|Edit|NotebookEdit）——写入成功后才触发，被拒绝的写入不会留痕。
 
 背景：content/research 用 directory-fork 隔离——各 agent 在 .agent-team/forks/<fork>/ 内独立工作。
 但 overlay accept 后 forks/ 被删，事后无任何证据能证明"隔离真发生过"：一个 LLM 完全可以
@@ -19,6 +19,8 @@ PreToolUse hook（matcher: Write|Edit|NotebookEdit）。
 """
 import sys, os, json, re
 from datetime import datetime
+
+from _common import append_jsonl, state_dir
 
 
 def allow():
@@ -50,9 +52,8 @@ def main():
     agent_type = payload.get("agent_type") or "main"
     session = payload.get("session_id") or "nosession"
 
-    evidence_dir = os.path.join(project_root, ".agent-team", "evidence")
     try:
-        os.makedirs(evidence_dir, exist_ok=True)
+        evidence_dir = state_dir(project_root, "evidence")
         rec = {
             "ts": datetime.now().isoformat(timespec="seconds"),
             "session": str(session),
@@ -60,8 +61,7 @@ def main():
             "fork": fork,
             "file": rel,
         }
-        with open(os.path.join(evidence_dir, "forks.jsonl"), "a", encoding="utf-8") as f:
-            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        append_jsonl(evidence_dir, "forks.jsonl", rec)
     except Exception:
         allow()  # fail-open：留痕失败绝不拖累正常写入
 
