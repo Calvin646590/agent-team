@@ -53,4 +53,4 @@ allowed-tools: [Read, Glob, Grep, Agent, Skill, "Edit(.agent-team/**)"]
 
 ---
 
-无参数或无法识别时，提示用法：`/agent-team init [kind] | start <任务> | status | mode <commander|observer> | accept | reject | resume`。
+无参数或无法识别时，提示用法：`/agent-team:agent-team init [kind] | start <任务> | status | mode <commander|observer> | accept | reject | resume`。

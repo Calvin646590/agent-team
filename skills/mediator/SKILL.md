@@ -33,7 +33,7 @@ description: agent-team 人机协调。当调度内核返回 escalate（任务�
 - **喊停**：不再运行 `next`，就不会再派新任务。告诉用户：
   - 还在运行的 agent 会自然结束，也可以由用户手动停止
   - 现状见 `.agent-team/tasks/index.md`
-  - 之后用 `/agent-team resume` 接着做，或 `/agent-team reject` 放弃并清理
+  - 之后用 `/agent-team:agent-team resume` 接着做，或 `/agent-team:agent-team reject` 放弃并清理
 
 ## 你不做
 不替用户做选择，不重写失败的产物（除非用户要求），不合并。

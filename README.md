@@ -200,6 +200,22 @@ development 项目开始前请先提交或 stash 手头的改动：agent 在独�
 
 ---
 
+## 仓库结构
+
+```
+.claude-plugin/       ← 插件清单 plugin.json、安装源清单 marketplace.json
+commands/             ← 斜杠命令 /agent-team:agent-team
+skills/               ← 主会话的三个角色：coordinator 决定派谁，scheduler 拆任务并推进，mediator 在卡住时请你决定
+agents/               ← 两个框架 agent：requirement-gatherer 澄清需求，merger 做收尾校验
+hooks/                ← 派发守卫、结果回收、写入守卫、office 快照、隔离留痕
+scripts/dag.py        ← 调度内核
+.github/workflows/    ← CI
+```
+
+版本历史、设计决策和全部测试在 [agent-team-dev](https://github.com/Calvin646590/agent-team-dev)，更新内容见它的 [CHANGELOG](https://github.com/Calvin646590/agent-team-dev/blob/main/docs/13-CHANGELOG.md)。
+
+---
+
 ## 许可证
 
 MIT
