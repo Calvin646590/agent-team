@@ -7,19 +7,19 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 ${CLAUDE_PLUGIN_ROOT}/hooks/office-snapshot-guard.py"
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/office-snapshot-guard.py\""
           },
           {
             "type": "command",
-            "command": "python3 ${CLAUDE_PLUGIN_ROOT}/hooks/fork-evidence-guard.py"
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/fork-evidence-guard.py\""
           },
           {
             "type": "command",
-            "command": "python3 ${CLAUDE_PLUGIN_ROOT}/hooks/worktree-evidence-guard.py"
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/worktree-evidence-guard.py\""
           },
           {
             "type": "command",
-            "command": "python3 ${CLAUDE_PLUGIN_ROOT}/hooks/files-scope-guard.py"
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/files-scope-guard.py\""
           }
         ]
       }

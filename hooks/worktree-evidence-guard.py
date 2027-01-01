@@ -18,22 +18,11 @@ linked worktree 的根目录是一个 `.git` **文件**（非目录），内容�
 import sys, os, json, re
 from datetime import datetime
 
+from _common import append_jsonl, find_worktree, safe_makedirs
+
 
 def allow():
     sys.exit(0)
-
-
-def find_dotgit(start_dir):
-    """从 start_dir 向上找 .git（文件或目录）。返回 (path, is_file) 或 (None, None)。"""
-    cur = start_dir
-    while True:
-        dg = os.path.join(cur, ".git")
-        if os.path.exists(dg):
-            return dg, os.path.isfile(dg)
-        parent = os.path.dirname(cur)
-        if parent == cur:
-            return None, None
-        cur = parent
 
 
 def parse_branch(gitdir_path):
@@ -64,29 +53,11 @@ def main():
     cwd = payload.get("cwd") or os.getcwd()
     abs_target = os.path.abspath(os.path.join(cwd, target))
 
-    dg, is_file = find_dotgit(os.path.dirname(abs_target))
-    if dg is None or not is_file:
-        allow()  # 不在 git 仓库内，或在主工作树（.git 是目录）→ 非 worktree，无关
-
-    # 解析 .git 文件中的 gitdir 指向
-    try:
-        with open(dg, "r", encoding="utf-8") as f:
-            content = f.read().strip()
-    except Exception:
-        allow()
-    m = re.match(r"gitdir:\s*(.+)$", content)
-    if not m:
-        allow()
-    gitdir_path = m.group(1).strip()
-
-    # 主仓库根 = gitdir 路径中 "/.git/worktrees/" 之前的部分
-    parts = gitdir_path.split("/.git/worktrees/")
-    if len(parts) != 2:
-        allow()  # 非标准 linked-worktree 结构
-    main_root = parts[0]
-    wtname = parts[1].split("/")[0]
-
-    worktree_root = os.path.dirname(dg)  # 含 .git 文件的目录 = worktree 根
+    found = find_worktree(abs_target)
+    if found is None:
+        allow()  # 不在 git 仓库内、在主工作树、或 .git 指针未通过双向校验
+    worktree_root, main_root, gitdir_path = found
+    wtname = os.path.basename(gitdir_path)
     try:
         rel = os.path.relpath(abs_target, worktree_root).replace(os.sep, "/")
     except Exception:
@@ -95,9 +66,8 @@ def main():
     agent_type = payload.get("agent_type") or "main"
     session = payload.get("session_id") or "nosession"
 
-    evidence_dir = os.path.join(main_root, ".agent-team", "evidence")
     try:
-        os.makedirs(evidence_dir, exist_ok=True)
+        evidence_dir = safe_makedirs(main_root, ".agent-team", "evidence")
         rec = {
             "ts": datetime.now().isoformat(timespec="seconds"),
             "session": str(session),
@@ -106,8 +76,7 @@ def main():
             "branch": branch,
             "file": rel,
         }
-        with open(os.path.join(evidence_dir, "worktrees.jsonl"), "a", encoding="utf-8") as f:
-            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        append_jsonl(evidence_dir, "worktrees.jsonl", rec)
     except Exception:
         allow()
 

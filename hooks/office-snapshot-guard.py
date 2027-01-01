@@ -17,27 +17,18 @@ office 场景下，任何子任务在覆盖一个**已存在**的文件之前，
 import sys, json, os, re, shutil
 from datetime import datetime
 
+from _common import append_jsonl, config_is, find_project_root, read_text, safe_makedirs
+
 
 def allow():
     # 不返回 permissionDecision：表示"不干预"，让写操作正常进行
     sys.exit(0)
 
 
-def project_root_from(cwd):
-    return cwd or os.getcwd()
-
-
 def is_office(project_root):
     """README team-config 是否 office 场景（kind: office 或 isolation: none）。"""
-    readme = os.path.join(project_root, "README.md")
-    try:
-        with open(readme, "r", encoding="utf-8") as f:
-            txt = f.read()
-    except Exception:
-        return False
-    # 粗取 team-config 段，避免误命中正文
-    return bool(re.search(r"kind:\s*office", txt) or
-                re.search(r"isolation:\s*none", txt))
+    text = read_text(os.path.join(project_root, "README.md"))
+    return config_is(text, "kind", "office") or config_is(text, "isolation", "none")
 
 
 def main():
@@ -52,13 +43,13 @@ def main():
         allow()
 
     cwd = payload.get("cwd") or os.getcwd()
-    project_root = project_root_from(cwd)
+    project_root = find_project_root(cwd) or cwd  # cwd 可能是子目录（ADR-0052）
 
     if not is_office(project_root):
         allow()  # 非 office：本 hook 不负责，放行
 
     # 解析目标为项目内相对路径
-    abs_target = os.path.abspath(os.path.join(project_root, target))
+    abs_target = os.path.abspath(os.path.join(cwd, target))
     try:
         rel = os.path.relpath(abs_target, os.path.abspath(project_root))
     except Exception:
@@ -66,7 +57,7 @@ def main():
     rel = rel.replace(os.sep, "/")
 
     # 跳过：项目外、.agent-team/ 内部、不存在（新建文件无前态）
-    if rel.startswith("..") or rel.startswith(".agent-team/"):
+    if rel == ".." or rel.startswith("../") or rel.startswith(".agent-team/"):
         allow()
     if not os.path.isfile(abs_target):
         allow()  # 新建文件，无可快照前态——正确地不动作
@@ -74,25 +65,25 @@ def main():
     # 会话级分组：用 session_id（V-13 证实 payload 含此字段，跨同次会话稳定）
     session = payload.get("session_id") or "nosession"
     session = re.sub(r"[^A-Za-z0-9_.-]", "_", str(session))[:64]
+    if session in ("", ".", ".."):
+        session = "nosession"
     agent_type = payload.get("agent_type") or "main"
 
-    snap_dir = os.path.join(project_root, ".agent-team", "snapshots", session)
-    snap_path = os.path.join(snap_dir, rel)
     try:
-        os.makedirs(os.path.dirname(snap_path), exist_ok=True)
+        snap_dir = safe_makedirs(project_root, ".agent-team", "snapshots", session)
+        snap_path = os.path.join(safe_makedirs(snap_dir, *rel.split("/")[:-1]),
+                                 os.path.basename(rel))
         # 已快照过同一文件的最早前态则不覆盖（保留任务开始前的版本）
-        if not os.path.exists(snap_path):
+        if not os.path.lexists(snap_path):
             shutil.copy2(abs_target, snap_path)
             # 记真实时间戳到 MANIFEST（datetime.now，绝非手打占位符）
-            manifest = os.path.join(snap_dir, "MANIFEST.jsonl")
             rec = {
                 "ts": datetime.now().isoformat(timespec="seconds"),
                 "agent_type": agent_type,
                 "original": rel,
                 "snapshot": os.path.relpath(snap_path, project_root).replace(os.sep, "/"),
             }
-            with open(manifest, "a", encoding="utf-8") as f:
-                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            append_jsonl(snap_dir, "MANIFEST.jsonl", rec)
     except Exception:
         allow()  # fail-open：快照失败绝不拖累正常写入
 

@@ -20,6 +20,8 @@ PreToolUse hook（matcher: Write|Edit|NotebookEdit）。
 import sys, os, json, re
 from datetime import datetime
 
+from _common import append_jsonl, safe_makedirs
+
 
 def allow():
     sys.exit(0)  # 不返回 decision = 不干预
@@ -50,9 +52,8 @@ def main():
     agent_type = payload.get("agent_type") or "main"
     session = payload.get("session_id") or "nosession"
 
-    evidence_dir = os.path.join(project_root, ".agent-team", "evidence")
     try:
-        os.makedirs(evidence_dir, exist_ok=True)
+        evidence_dir = safe_makedirs(project_root, ".agent-team", "evidence")
         rec = {
             "ts": datetime.now().isoformat(timespec="seconds"),
             "session": str(session),
@@ -60,8 +61,7 @@ def main():
             "fork": fork,
             "file": rel,
         }
-        with open(os.path.join(evidence_dir, "forks.jsonl"), "a", encoding="utf-8") as f:
-            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        append_jsonl(evidence_dir, "forks.jsonl", rec)
     except Exception:
         allow()  # fail-open：留痕失败绝不拖累正常写入
 

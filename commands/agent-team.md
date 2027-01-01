@@ -22,7 +22,7 @@ allowed-tools: [Read, Write, Edit, Bash, Glob, Grep, Agent, Skill]
 
 1. **复杂度闸门**（ADR-0040）：判断任务是否真需要多角色协作。
    - 真不需要 → **显式告诉用户**"这个任务单 agent 更划算，是否仍要用 team？"，等用户回答。**不要默默自己干。**
-2. **读配置**：`.claude/agents/` 是否存在（否则报 NoAgentsDir + 提示 /agent-team init）；读 README team-config（kind / mode / derivation_rules / retry / files_scope_enforcement）。
+2. **读配置**：`.claude/agents/` 是否存在（否则报 NoAgentsDir + 提示用户按插件 README 示例手动创建）；读 README team-config（kind / mode / derivation_rules / retry / files_scope_enforcement）。
 3. **派生决策**：规则匹配 → LLM 兜底，定出本次业务 agent 集合（保守，能少则少）。
 4. **进入 Scheduler**：用 Skill 工具调 `scheduler` skill，**必须真的做这些事**（缺一不可，否则视为绕过框架）：
    - 把任务拆成子任务，**逐个写 `.agent-team/tasks/<id>.md`**（含 `depends_on` / `owner` / `status` / `outputs` / `quality_gate`）
@@ -45,7 +45,7 @@ allowed-tools: [Read, Write, Edit, Bash, Glob, Grep, Agent, Skill]
 读 `.agent-team/candidate.md` 获取待审 PublishCandidate（schema 详见 `agents/merger.md` 步骤 4，字段含 `quality` / `task_failures` / `integration_errors` / `quality_unknowns` / `artifacts` / `conflicts` / `rollback_hint`）。确认 `quality` 为 `passed`（或用户明确接受 `failed` / `unknown` 风险）；按 `publish_strategy` 执行 apply：
 
 - **`pr-style`**（development）→ `git merge --no-ff` 将整合分支并入目标分支；apply 后删除 integration 分支 + 清理临时 worktree（`git worktree remove`）。**保留 `.agent-team/evidence/worktrees.jsonl`**（ADR-0055：worktree 隔离证据，供事后审计，勿随 worktree 一起清掉）
-- **`overlay`**（content / research）→ 从 `.agent-team/forks/` 中各 fork 取 outputs 声明的文件，覆盖写入主工作区对应路径；旧版文件备份到 `.agent-team/history/<timestamp>/`；apply 后**只删 `.agent-team/forks/`**（ADR-0054：**绝不** `rm -rf .agent-team/`——`.agent-team/evidence/forks.jsonl` 是隔离证据，须保留以供事后审计）
+- **`overlay`**（content / research）→ 从 `.agent-team/forks/` 中各 fork 取 outputs 声明的文件，覆盖写入主工作区对应路径（**先校验路径**：绝对路径、含 `..`、或经符号链接指向项目外的一律拒绝并报告用户）；旧版文件备份到 `.agent-team/history/<timestamp>/`；apply 后**只删 `.agent-team/forks/`**（ADR-0054：**绝不** `rm -rf .agent-team/`——`.agent-team/evidence/forks.jsonl` 是隔离证据，须保留以供事后审计）
 - **`direct`**（office）→ 产物已在项目根目录；若 candidate 含 `external_actions`（如发邮件、写日历）且 `apply_policy != dry-run`，逐条执行并记录结果；`dry-run` 模式下仅标记完成 + 列出"若真执行会做的动作"；apply 后保留 snapshots（供后续回滚）
 
 apply 完成后记 `.agent-team/log.md`（apply 时间 + strategy + 结果）。

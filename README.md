@@ -11,9 +11,14 @@
 > 真正由**代码强制**、不依赖 LLM 自觉的只有 hooks：
 > - `hooks/files-scope-guard.py` —— strict 模式下越界写入 deny（需 README 配 `files_scope_enforcement: strict`）
 > - `hooks/office-snapshot-guard.py` —— office 覆盖既有文件前自动写前快照
+> - `hooks/fork-evidence-guard.py` / `hooks/worktree-evidence-guard.py` —— 隔离写入留痕（只记录，不拦截）
+>
+> **强制层的边界**：以上 hook 只覆盖 `Write` / `Edit` / `NotebookEdit`。agent 通过 `Bash` 写文件
+> （`>`、`sed -i`、`cp` 等）**不受约束，也不会产生快照或留痕**。需要硬隔离的 agent 请在其 `tools` 中去掉 `Bash`。
 >
 > 想验证某次运行是否**真的**按描述执行（而非 LLM 叙述了成功），用机器校验而非读它的 log：
-> `bash pressure-test/verify/run-all.sh`（退出码 0 才算数）。背景见 `docs/16-诚实复审报告`。
+> `bash pressure-test/verify/run-all.sh`（退出码 0 才算数）。该脚本与 `docs/16-诚实复审报告` 位于
+> [agent-team-dev](https://github.com/Calvin646590/agent-team-dev) 仓库。
 
 ## 核心特性
 
@@ -57,6 +62,7 @@ mode_default: commander    # commander | observer
 isolation: git-worktree    # 由 kind 决定，可显式覆盖
 publish_strategy: pr-style # pr-style | overlay | direct
 apply_policy: require-review # require-review | auto-apply | dry-run
+files_scope_enforcement: strict # strict | advisory（缺省 advisory，不拦截越界写入）
 
 derivation_rules:
   - pattern: "feat|add|impl"
@@ -67,7 +73,6 @@ derivation_rules:
 
 retry:
   max_attempts: 3
-  backoff: exponential
 ```
 ```
 
@@ -90,6 +95,8 @@ triggers:
 
 你是项目的 TypeScript 开发者。[具体职责说明...]
 ```
+
+strict 模式下 `write: []` 表示只读；完全不写 `files_scope.write` 则不限制。
 
 ### 3. 启动任务
 
@@ -154,7 +161,8 @@ Coordinator 自动判断复杂度、读取配置、派生 agent 集合，交 Sch
   candidate.md        ← Merger 产出的 PublishCandidate
   state.md            ← 当前模式（commander/observer）+ checkpoint
   forks/              ← content/research 场景的 directory-fork 目录
-  snapshots/          ← office 场景的写前快照
+  snapshots/          ← office 场景的写前快照（含被覆盖文件的原文，提交前请确认无敏感内容）
+  evidence/           ← fork / worktree 隔离留痕（accept 后保留）
   history/            ← overlay accept 时旧版文件备份
 ```
 
@@ -162,7 +170,7 @@ Coordinator 自动判断复杂度、读取配置、派生 agent 集合，交 Sch
 
 ## 失败处理
 
-当某个子任务失败时，Scheduler 先自动重试（最多 3 次，指数退避）。用尽后升级给用户选择：
+当某个子任务失败时，Scheduler 先自动重试（最多 3 次，立即重派，无定时退避）。用尽后升级给用户选择：
 
 | 选项 | 行为 |
 |------|------|
