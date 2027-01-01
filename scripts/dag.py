@@ -48,6 +48,7 @@ CANDIDATE = ".agent-team/candidate.md"  # 收尾任务唯一的产出
 INIT = "/agent-team:agent-team init"
 EXTERNAL = "external-action:"  # outputs 里登记、留到 accept 之后才执行的外部动作
 NOT_FORKED = (".git", ".agent-team", "node_modules")
+SETTLE = 3  # 秒，见 step
 
 
 class Refused(Exception):
@@ -422,6 +423,20 @@ def problems(p):
 
 
 # ── 推进 ───────────────────────────────────────────────────
+
+
+def step(cwd):
+    """next：推进一步。毫无进展时稍等再看，因为运行时不等登记失败的 hook，agent 出错的通知可能比它先到。"""
+    with locked(cwd) as p:
+        result = advance(p)
+        seen = {t.path: read_text(t.path) for t in p.tasks.values()}
+    deadline = time.monotonic() + SETTLE
+    while result["action"] == "wait" and "finished" not in result and time.monotonic() < deadline:
+        time.sleep(0.05)
+        if any(read_text(path) != text for path, text in seen.items()):
+            with locked(cwd) as p:
+                return advance(p)
+    return result
 
 
 def advance(p):
@@ -936,9 +951,9 @@ def main(argv):
     command, *args = argv or [""]
     if command == "check" and not args:
         return check(find_project(os.getcwd()))
+    if command == "next" and not args:
+        return step(os.getcwd())
     with locked(os.getcwd()) as p:
-        if command == "next" and not args:
-            return advance(p)
         if command == "fail" and len(args) >= 2:
             t = p.tasks.get(args[0])
             if not t or t.status != "in_progress":

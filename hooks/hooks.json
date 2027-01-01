@@ -1,5 +1,5 @@
 {
-  "description": "agent-team hooks（代码强制层）：派发守卫、worktree 同步与结果回收；写入前的 office 快照与写入范围守卫；写入成功后的隔离留痕",
+  "description": "agent-team hooks（代码强制层）：派发守卫、worktree 同步、结果回收与失败登记；写入前的 office 快照与写入范围守卫；写入成功后的隔离留痕",
   "hooks": {
     "PreToolUse": [
       {
@@ -37,6 +37,15 @@
     ],
     "PostToolUse": [
       {
+        "matcher": "Agent|Task",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/task-lifecycle.py\""
+          }
+        ]
+      },
+      {
         "matcher": "Write|Edit|NotebookEdit",
         "hooks": [
           {
@@ -46,6 +55,17 @@
           {
             "type": "command",
             "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/worktree-evidence-guard.py\""
+          }
+        ]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "matcher": "Agent|Task",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/task-lifecycle.py\""
           }
         ]
       }
@@ -68,6 +88,16 @@
             "type": "command",
             "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/task-lifecycle.py\"",
             "timeout": 600
+          }
+        ]
+      }
+    ],
+    "StopFailure": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/task-lifecycle.py\""
           }
         ]
       }

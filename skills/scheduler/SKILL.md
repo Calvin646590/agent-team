@@ -46,10 +46,11 @@ python3 "${CLAUDE_PLUGIN_ROOT}/scripts/dag.py" next
 | `escalate` | 用 Skill 工具调 `mediator`，由用户决定 |
 | `present` | 读 `candidate`，把结论、改动和问题讲给用户；照 `hint` 处理，不要擅自 accept |
 
-- 每收到一个 agent 的完成通知就运行一次 `next`，不必等同一批全部结束。
-- 同一个任务失败后，`next` 会自动给出带失败原因的新参数，照派即可。
+- 每收到一个 agent 的完成或出错通知就运行一次 `next`，不必等同一批全部结束。
+- 任务失败后（包括 agent 没能启动、中途出错），`next` 会自动给出带失败原因的新参数，照派即可，不要用 SendMessage 续跑旧的 agent。
 - `finished` 里的 `next_steps` 是 agent 的建议：本轮目标确实需要，才新增任务文件。
-- agent 已经停止、`next` 却还在等它（崩溃、被中断、没派出去），告诉内核：
+- 派发时报 `Agent type … not found`：这个 agent 是本次会话里新建的，还没加载。不要反复派，请用户新开一个会话，再运行 `/agent-team:agent-team resume`。
+- agent 已经停止、`next` 却还在等它（被中断，或始终没给出结果块），告诉内核：
 
 ```bash
 python3 "${CLAUDE_PLUGIN_ROOT}/scripts/dag.py" fail <id> "<原因>"

@@ -13,9 +13,9 @@ allowed-tools: [Read, Glob, Grep, Agent, Skill, "Edit(.agent-team/**)"]
 ## `init [kind]`
 给还没配置的项目写好 `team-config` 和业务 agent。先看项目、再提方案，用户确认后才动手：
 
-1. 读 README、目录结构和 `package.json` 之类的文件，判断 `kind`（带了参数就用参数）：`development` 写代码 / `content` 写内容 / `research` 调研 / `office` 办公。
+1. 先读 `${CLAUDE_PLUGIN_ROOT}/README.md` 的"快速开始"，了解配置和 agent 的写法；再读项目的 README、目录结构和 `package.json` 之类的文件，判断 `kind`（带了参数就用参数）：`development` 写代码 / `content` 写内容 / `research` 调研 / `office` 办公。
 2. 提议 2–4 个角色，每个一句话职责和写入范围（`files_scope.write`）。范围按项目真实的目录来定，互不重叠，合起来覆盖要产出的文件；只读的角色写 `[]`。已有的 agent 直接沿用。
-3. 用户确认后再写，格式照 `${CLAUDE_PLUGIN_ROOT}/README.md` 的"快速开始"：
+3. 用户确认后再写：
    - README 末尾追加 `team-config` 代码块，没有 README 就新建；已有 `team-config` 就不动
    - 每个角色一个 `.claude/agents/<name>.md`，`name` 和 `description` 必填，正文写清职责、风格和不做什么；同名文件不覆盖
 4. 运行 `D check`，按 `problems` 修到没有为止。development 还要请用户先提交这些文件。
