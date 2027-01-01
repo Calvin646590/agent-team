@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 agent-team directory-fork 运行时证据守卫（诚实复审方案二 / ADR-0054）。
-PreToolUse hook（matcher: Write|Edit|NotebookEdit）。
+PostToolUse hook（matcher: Write|Edit|NotebookEdit）——写入成功后才触发，被拒绝的写入不会留痕。
 
 背景：content/research 用 directory-fork 隔离——各 agent 在 .agent-team/forks/<fork>/ 内独立工作。
 但 overlay accept 后 forks/ 被删，事后无任何证据能证明"隔离真发生过"：一个 LLM 完全可以

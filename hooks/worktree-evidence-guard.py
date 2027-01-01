@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 agent-team git-worktree 运行时证据守卫（诚实复审方案二·收尾 / ADR-0055）。
-PreToolUse hook（matcher: Write|Edit|NotebookEdit）。
+PostToolUse hook（matcher: Write|Edit|NotebookEdit）——写入成功后才触发，被拒绝的写入不会留痕。
 
 背景：development 用 git worktree 隔离——各 subagent 在自己的 worktree（独立分支）里工作。
 但 pr-style accept 后会 `git worktree remove` + 删分支 → 事后无证据证明隔离真发生过：
