@@ -17,7 +17,7 @@ office 场景下，任何子任务在覆盖一个**已存在**的文件之前，
 import sys, json, os, re, shutil
 from datetime import datetime
 
-from _common import append_jsonl, config_is, find_project_root, read_text, safe_makedirs
+from _common import append_jsonl, config_value, find_project_root, read_text, safe_makedirs
 
 
 def allow():
@@ -28,7 +28,7 @@ def allow():
 def is_office(project_root):
     """README team-config 是否 office 场景（kind: office 或 isolation: none）。"""
     text = read_text(os.path.join(project_root, "README.md"))
-    return config_is(text, "kind", "office") or config_is(text, "isolation", "none")
+    return config_value(text, "kind") == "office" or config_value(text, "isolation") == "none"
 
 
 def main():

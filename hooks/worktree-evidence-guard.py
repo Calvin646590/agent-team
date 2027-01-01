@@ -10,15 +10,15 @@ LLM 可不建 worktree、直接在主工作树上改，再谎称"worktree 隔离
 worktree 路径由 Agent 工具动态创建、位置不固定，无法靠路径前缀识别。但 git 有**规范信号**：
 linked worktree 的根目录是一个 `.git` **文件**（非目录），内容形如
     gitdir: /abs/main-repo/.git/worktrees/<wtname>
-据此可判定"本次写入发生在某 worktree 内"，并解析出主仓库根 + 分支名。
-留痕写到**主仓库**的 .agent-team/evidence/worktrees.jsonl，worktree 被删也带不走。
+据此可判定"本次写入发生在某 worktree 内"，并解析出分支名。
+留痕写到**会话项目**的 .agent-team/evidence/worktrees.jsonl，worktree 被删也带不走。
 
 永远 allow（只记录，不阻塞）；fail-open。
 """
 import sys, os, json, re
 from datetime import datetime
 
-from _common import append_jsonl, find_worktree, safe_makedirs
+from _common import append_jsonl, git_location, safe_makedirs, session_root
 
 
 def allow():
@@ -53,26 +53,23 @@ def main():
     cwd = payload.get("cwd") or os.getcwd()
     abs_target = os.path.abspath(os.path.join(cwd, target))
 
-    found = find_worktree(abs_target)
-    if found is None:
-        allow()  # 不在 git 仓库内、在主工作树、或 .git 指针未通过双向校验
-    worktree_root, main_root, gitdir_path = found
-    wtname = os.path.basename(gitdir_path)
-    try:
-        rel = os.path.relpath(abs_target, worktree_root).replace(os.sep, "/")
-    except Exception:
-        rel = os.path.basename(abs_target)
-    branch = parse_branch(gitdir_path)
+    # 只管用了 agent-team 的项目，且写入发生在会话自己那棵工作树之外的 worktree 里
+    root = session_root(cwd)
+    here, home = git_location(abs_target), git_location(root) if root else None
+    if not here or not here.gitdir or not home or here.top == home.top:
+        allow()
+    rel = os.path.relpath(abs_target, here.top).replace(os.sep, "/")
+    branch = parse_branch(here.gitdir)
     agent_type = payload.get("agent_type") or "main"
     session = payload.get("session_id") or "nosession"
 
     try:
-        evidence_dir = safe_makedirs(main_root, ".agent-team", "evidence")
+        evidence_dir = safe_makedirs(root, ".agent-team", "evidence")
         rec = {
             "ts": datetime.now().isoformat(timespec="seconds"),
             "session": str(session),
             "agent_type": agent_type,
-            "worktree": wtname,
+            "worktree": os.path.basename(here.gitdir),
             "branch": branch,
             "file": rel,
         }
