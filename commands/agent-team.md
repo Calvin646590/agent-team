@@ -1,14 +1,14 @@
 ---
 description: agent-team 强制入口。/agent-team start <任务> 走 Coordinator → Scheduler → Merger 全流程（不许自己直接做）；还支持 status / mode / accept / reject / resume。
 argument-hint: start <任务描述> | status | mode <commander|observer> | accept | reject | resume
-allowed-tools: [Read, Write, Edit, Bash, Glob, Grep, Agent, Skill]
+allowed-tools: [Read, Glob, Grep, Agent, Skill, "Edit(.agent-team/**)"]
 ---
 
 # /agent-team
 
 用户**显式要求**用 agent-team 框架。本次参数：`$ARGUMENTS`，按第一个词处理。
 
-下文的 `D` 代表 `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/dag.py"`，在项目目录内运行。它输出 `error` 时，把原因告诉用户并按它处理，不要绕过它手动操作。
+下文的 `D` 代表 `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/dag.py"`，在项目目录内运行。它输出 `error` 时，把原因告诉用户并按它处理，不要绕过它手动操作。需要用户决定的命令（accept / reject / retry / skip / assign）会弹出授权提示，这是有意的。
 
 ## `start <任务描述>`
 
@@ -28,12 +28,14 @@ allowed-tools: [Read, Write, Edit, Bash, Glob, Grep, Agent, Skill]
 ## `accept`
 运行 `D accept`。
 
-- 候选质量不是 `passed`，或主工作区的文件在运行期间被改过时，它会拒绝并说明原因。把原因讲清楚，用户**明确接受**后才能用 `D accept --force`。
-- 成功后告诉用户改动去了哪里（`merged_into` / `applied`）、旧版备份在哪（`backup`）、有什么被保留下来没清理（`kept`）。
-- 有 `external_actions` 时：`apply_policy` 是 `dry-run` 就只列出来；否则逐条征得用户同意后再执行。
+- 候选质量不是 `passed`，或会覆盖用户在运行期间改过的文件时，它会拒绝并列出全部原因。逐条讲清楚，用户**明确接受**后才能用 `D accept --force`。
+- 成功后告诉用户改动去了哪里（`merged_into` / `applied`；dry-run 没有生效，成果在 `branch` / `outputs`）、旧版备份在哪（`backup`）、有什么被保留下来没清理（`kept`）。
+- 有 `external_actions` 时照 `external_hint` 处理。
 
 ## `reject`
-确认没有 agent 还在运行，然后运行 `D reject`。主工作区回到开始前的状态，隔离工作区被清理，记录归档在 `history`。office 的产物本来就写在主工作区，按输出的 `snapshots` 告诉用户如何还原。
+运行 `D reject`。它提示有 agent 可能还在运行时，先确认都已停止，再用 `D reject --force`。
+
+主工作区回到开始前的状态，记录归档在 `history`。告诉用户放弃的成果怎么找回：内容类在 `discarded`，代码类按 `.agent-team/log.md` 里 `drop branch` 一行的提交号 `git branch <名字> <提交号>`。office 的产物本来就写在主工作区，按输出的 `snapshots` 告诉用户如何还原。
 
 ## `resume`
 用 Skill 工具加载 `scheduler`，跳过拆任务，直接从 `next` 开始。`next` 若在等待上次会话派出的 agent，它们已经随会话结束，运行 `D retry <id>...` 重新派发。没有任务文件时，提示用户用 `start`。

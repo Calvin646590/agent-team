@@ -39,13 +39,13 @@ def deny(reason):
     sys.exit(0)
 
 
-def assigned_workspaces(root, agent_type):
+def assigned_workspaces(root, agent_type, agent_id):
     """该 agent 进行中任务的工作区。git-worktree 的隔离由 Claude Code 保证，不在此列。"""
     try:
-        tasks = dag.Project(root).with_status("in_progress")
+        tasks = dag.Project(root).assigned(agent_type, agent_id)
     except (dag.Refused, ValueError):
         return []
-    return [t.text("workspace") for t in tasks if t.owner == agent_type and t.text("workspace")]
+    return [t.text("workspace") for t in tasks if t.text("workspace")]
 
 
 def scope_relative(target, cwd, root):
@@ -84,7 +84,7 @@ def main():
         allow()  # 找不到带 team-config 的项目根 → 无从判断，放行
 
     real = os.path.realpath(os.path.join(cwd, target))
-    spaces = assigned_workspaces(root, agent_type)
+    spaces = assigned_workspaces(root, agent_type, payload.get("agent_id"))
     if spaces and is_within(real, os.path.realpath(root)) and not any(is_within(real, w) for w in spaces):
         deny(f"agent-team: '{agent_type}' 的工作区是 {'、'.join(spaces)}，请改写那里的副本，不要直接改 {real}")
 

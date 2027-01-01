@@ -20,7 +20,7 @@ PostToolUse hook（matcher: Write|Edit|NotebookEdit）——写入成功后才�
 import sys, os, json, re
 from datetime import datetime
 
-from _common import append_jsonl, safe_makedirs
+from _common import append_jsonl, state_dir
 
 
 def allow():
@@ -53,7 +53,7 @@ def main():
     session = payload.get("session_id") or "nosession"
 
     try:
-        evidence_dir = safe_makedirs(project_root, ".agent-team", "evidence")
+        evidence_dir = state_dir(project_root, "evidence")
         rec = {
             "ts": datetime.now().isoformat(timespec="seconds"),
             "session": str(session),

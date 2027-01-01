@@ -1,7 +1,9 @@
 """agent-team hooks 与 scripts/dag.py 的公共函数：定位项目、解析配置、不跟随符号链接的安全写入。"""
+import contextlib
 import json
 import os
 import re
+import subprocess
 from collections import namedtuple
 
 # ── 读取与解析 ──────────────────────────────────────────────
@@ -15,12 +17,17 @@ def read_text(path):
         return None
 
 
+def team_config(readme_text):
+    """README 里 team-config 的正文：第一个含 kind 的代码块；没写成代码块时取提到 team-config 之后的全部文本。"""
+    text = (readme_text or "").partition("team-config")[2]
+    blocks = re.findall(r"```[^\n]*\n(.*?)```", text, re.S)
+    return next((block for block in blocks if re.search(r"(?m)^[ \t]*kind:", block)), text)
+
+
 def config_value(readme_text, key):
-    """team-config 里 `key: value` 的值；行首锚定，容忍引号与行尾注释。没有则返回 None。"""
-    text = readme_text or ""
-    found = re.search(rf"(?m)^[ \t]*{re.escape(key)}:[ \t]*([\"']?)([\w-]+)\1[ \t]*(?:#.*)?$",
-                      text[max(text.find("team-config"), 0):])
-    return found.group(2) if found else None
+    """team-config 里 `key: value` 的值；行首锚定，去掉引号与行尾注释。没有则返回 None。"""
+    found = re.search(rf"(?m)^[ \t]*{re.escape(key)}:[ \t]*([\"']?)(.*?)\1[ \t]*(?:#.*)?$", team_config(readme_text))
+    return found.group(2) or None if found else None
 
 
 FRONTMATTER = re.compile(r"---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|$)", re.S)
@@ -130,26 +137,20 @@ def git_location(path):
     return GitLocation(top, os.path.dirname(common), gitdir)
 
 
-def project_candidates(cwd):
-    """可能的项目根，由可信到次之：会话目录 → cwd 向上 → cwd 所在 worktree 在主仓库里的对应位置。"""
-    found = [find_project_root(d) for d in (os.environ.get("CLAUDE_PROJECT_DIR"), cwd) if d]
-    here = git_location(cwd)
-    if here and here.gitdir:
-        found.append(find_project_root(os.path.join(here.repo, os.path.relpath(found[-1] or cwd, here.top))))
-    return list(dict.fromkeys(root for root in found if root))
-
-
 def session_root(cwd):
     """本次会话的项目根，没有 team-config 时返回 None。
 
     worktree / fork 是 agent 可写的副本，不能当配置来源。运行时给出的 CLAUDE_PROJECT_DIR 始终是
-    会话自己的目录（会话本身跑在 worktree 里时也对）；没有它时退回主仓库。
+    会话自己的目录（会话本身跑在 worktree 里时也对）；没有它时，worktree 里的 cwd 换算到主仓库的对应位置。
     """
-    candidates = project_candidates(cwd)
     declared = os.environ.get("CLAUDE_PROJECT_DIR")
-    if declared and find_project_root(declared):
-        return candidates[0]
-    return candidates[-1] if candidates else None
+    root = find_project_root(declared) if declared else None
+    if root:
+        return root
+    root, here = find_project_root(cwd), git_location(cwd)
+    if here and here.gitdir:
+        return find_project_root(os.path.join(here.repo, os.path.relpath(root or cwd, here.top))) or root
+    return root
 
 
 def copy_base(path, root):
@@ -254,6 +255,23 @@ def safe_makedirs(root, *parts):
             raise OSError(f"拒绝跟随符号链接: {cur}")
         os.makedirs(cur, exist_ok=True)
     return cur
+
+
+def state_dir(root, *parts):
+    """root/.agent-team 下的目录，没有就建。
+
+    里面有快照和项目副本，默认不该进版本库：项目没提交过 .agent-team 时，放一个忽略一切的 .gitignore。
+    """
+    base = safe_makedirs(root, ".agent-team")
+    if not os.path.lexists(os.path.join(base, ".gitignore")):
+        tracked = ""
+        with contextlib.suppress(OSError):  # 没装 git
+            if git_location(root):
+                tracked = subprocess.run(["git", "-C", root, "ls-files", "--", ".agent-team"], stdin=subprocess.DEVNULL,
+                                         capture_output=True, text=True).stdout
+        if not tracked:
+            append_line(base, ".gitignore", "*")
+    return safe_makedirs(base, *parts)
 
 
 def append_line(directory, name, line):

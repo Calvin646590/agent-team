@@ -18,7 +18,7 @@ linked worktree 的根目录是一个 `.git` **文件**（非目录），内容�
 import sys, os, json, re
 from datetime import datetime
 
-from _common import append_jsonl, git_location, safe_makedirs, session_root
+from _common import append_jsonl, git_location, session_root, state_dir
 
 
 def allow():
@@ -64,7 +64,7 @@ def main():
     session = payload.get("session_id") or "nosession"
 
     try:
-        evidence_dir = safe_makedirs(root, ".agent-team", "evidence")
+        evidence_dir = state_dir(root, "evidence")
         rec = {
             "ts": datetime.now().isoformat(timespec="seconds"),
             "session": str(session),

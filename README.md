@@ -8,9 +8,10 @@
 |---|---|
 | 依赖顺序、并发、重试次数 | 任务怎么拆、派给谁 |
 | 隔离工作区的创建、同步与合并 | 产物内容好不好 |
-| 声明的产出真实存在；strict 下没有越出写入范围 | 收尾校验的结论（由 Merger 给出） |
+| 声明的产出真实存在、这次真的改过；strict 下没有越出写入范围 | 收尾校验的结论（由 Merger 给出） |
 | development / content / research 在你 accept 之前不改你的分支和文件 | 主会话是否照内核的输出做 |
 | office 覆盖已有文件前先存快照 | |
+| agent 改动或弄丢 README 里的 `team-config` 会被退回（office 除外） | |
 
 **边界**：写入守卫和快照只覆盖 `Write` / `Edit` / `NotebookEdit`，agent 用 `Bash` 写文件（`>`、`sed -i`、`cp`）不经过它们。
 git-worktree 隔离下，合并前会按 git 里的真实改动复核，越界的不会合并；office 直接写主工作区，没有这道复核。需要硬隔离的 agent，请在其 `tools` 中去掉 `Bash`。
@@ -70,8 +71,19 @@ derivation_rules:
 
 retry:
   max_attempts: 3          # 每个任务最多尝试几次
+
+# test_command: npm test          # 收尾校验运行的命令，不写则自动判断
+# none_concurrency: file-parallel # office 允许并发；只在 strict 且写入范围不重叠时生效
 ```
 ````
+
+`apply_policy` 决定成果怎么生效：
+
+- `require-review`：你确认后才合并到原分支，或覆盖到主工作区
+- `auto-apply`：校验通过就自动生效；没通过、或会覆盖你改过的文件时仍然问你
+- `dry-run`：只出成果，不生效。development 留在整合分支，content / research 留在 `history/<时间>/outputs/`，对外动作只列出来
+
+设置写错会直接报错，不会悄悄当成缺省值。
 
 ### 2. 定义业务 agent
 
@@ -108,7 +120,7 @@ development 项目开始前请先提交或 stash 手头的改动：agent 在独�
 全部任务完成后，Merger 对整合结果做一次独立校验，写出 `.agent-team/candidate.md`：
 
 ```
-/agent-team:agent-team accept   ← 合并到原分支，或覆盖到主工作区（旧版备份）
+/agent-team:agent-team accept   ← 合并到原分支，或覆盖到主工作区（旧版备份）；dry-run 时只结束本轮
 /agent-team:agent-team reject   ← 放弃，回到开始前的状态
 ```
 
@@ -121,7 +133,7 @@ development 项目开始前请先提交或 stash 手头的改动：agent 在独�
 | `/agent-team:agent-team start <任务>` | 启动完整流程：拆任务 → 派 agent → 收尾校验 |
 | `/agent-team:agent-team status` | 查看各任务进度 |
 | `/agent-team:agent-team accept` | 接受候选，让改动生效 |
-| `/agent-team:agent-team reject` | 放弃候选并清理隔离工作区，记录归档 |
+| `/agent-team:agent-team reject` | 放弃本轮并清理隔离工作区；放弃的成果仍可找回 |
 | `/agent-team:agent-team resume` | 会话中断后接着做 |
 | `/agent-team:agent-team mode commander` | 派生方案、任务拆分、合并前都先给你确认 |
 | `/agent-team:agent-team mode observer` | 仅失败和合并前询问 |
@@ -130,7 +142,12 @@ development 项目开始前请先提交或 stash 手头的改动：agent 在独�
 
 ### 权限
 
-插件会自动放行推进任务的命令（`dag.py next` / `fail` / `retry` / `skip` / `assign`），否则每完成一个任务都要你点一次允许。它们只改动本轮的隔离工作区和状态。`accept` / `reject` 不自动放行；你自己设置的 deny / ask 规则始终优先。
+- **自动放行**：推进任务的 `dag.py next` 和 `dag.py fail`，否则每完成一个任务都要你点一次允许。它们只改动本轮的隔离工作区和状态
+- **不自动放行**：`accept` / `reject` / `retry` / `skip` / `assign`，这些该由你决定，default 和 acceptEdits 模式下会弹出授权提示。例外：你设置了 `apply_policy: auto-apply` 时，`accept` 也自动放行
+- **直接拦下**：子 agent 运行调度命令
+- **照你的设置**：agent 写文件、跑命令，和平时一样按你的权限模式询问。任务多时建议用 acceptEdits 或 auto 模式
+
+你自己设置的 deny / ask 规则始终优先。
 
 ---
 
@@ -147,7 +164,7 @@ development 项目开始前请先提交或 stash 手头的改动：agent 在独�
 
 ## 项目工作目录
 
-运行时的文件都在 `.agent-team/` 下，建议加进 `.gitignore`：
+运行时的文件都在 `.agent-team/` 下。里面有快照和项目副本，所以首次创建时会放一个忽略全部内容的 `.gitignore`；想把记录提交进仓库，删掉它并提交一次即可，之后不会再加回来。
 
 ```
 .agent-team/
@@ -157,18 +174,18 @@ development 项目开始前请先提交或 stash 手头的改动：agent 在独�
   log.md              ← 每次启动、回报、完成、失败各一行
   decisions.md        ← 派生决策缓存
   state.md            ← 当前模式（commander / observer）
-  run.json            ← 本轮的分支和 worktree
+  run.json            ← 本轮的分支、agent 和 worktree
   forks/              ← directory-fork 的工作区
-  snapshots/          ← office 的写前快照（含被覆盖文件的原文，提交前请确认无敏感内容）
+  snapshots/          ← office 的写前快照（含被覆盖文件的原文）
   evidence/           ← 隔离留痕，长期保留
-  history/<时间>/      ← 已结束轮次的任务记录，以及 accept 时被覆盖文件的备份
+  history/<时间>/      ← 已结束轮次的记录，以及：被覆盖文件的备份（replaced/）、放弃的产出（discarded/）、dry-run 的成果（outputs/）
 ```
 
 ---
 
 ## 失败处理
 
-产出不合格、与并行任务冲突、agent 中途停止，都算一次失败。内核带着原因重派，次数用尽后交给你决定：
+产出不存在或没有改动、越出写入范围、与并行任务冲突、agent 中途停止，都算一次失败。内核带着原因重派，次数用尽后交给你决定：
 
 | 选项 | 行为 |
 |------|------|

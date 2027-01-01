@@ -48,6 +48,7 @@ python3 "${CLAUDE_PLUGIN_ROOT}/scripts/dag.py" next
 
 - 每收到一个 agent 的完成通知就运行一次 `next`，不必等同一批全部结束。
 - 同一个任务失败后，`next` 会自动给出带失败原因的新参数，照派即可。
+- `finished` 里的 `next_steps` 是 agent 的建议：本轮目标确实需要，才新增任务文件。
 - agent 已经停止、`next` 却还在等它（崩溃、被中断、没派出去），告诉内核：
 
 ```bash

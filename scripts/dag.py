@@ -9,7 +9,7 @@
   dag.py skip <id>...         跳过；下游视为依赖已满足
   dag.py assign <id> <owner>  换人后重新排队（重试次数不清零）
   dag.py accept [--force]     接受候选：合并或覆盖到主工作区，并归档本轮记录
-  dag.py reject               放弃候选：清理隔离工作区，并归档本轮记录
+  dag.py reject [--force]     放弃本轮：清理隔离工作区，并归档本轮记录
 
 输出 JSON，其中 action 是下一步。拒绝执行时输出 error，退出码 1。
 """
@@ -22,19 +22,28 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from datetime import datetime
+import time
+from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "hooks"))
 from _common import (FRONTMATTER, append_line, config_value, copy_base, find_agent_frontmatter,  # noqa: E402
-                     git_location, in_scope, is_within, project_candidates, read_text, safe_makedirs, split_items,
+                     git_location, in_scope, is_within, read_text, session_root, split_items, state_dir, team_config,
                      write_globs, yaml_items)
 
 STATUSES = ("pending", "in_progress", "blocked", "done", "failed", "skipped")
 SETTLED = ("done", "skipped")
 EMOJI = dict(zip(STATUSES, "⏳ 🟡 ⏸️ ✅ ❌ ⤼".split()))
-ISOLATION = {"development": "git-worktree", "content": "directory-fork", "research": "directory-fork",
-             "office": "none"}
+KINDS = {"development": {"isolation": "git-worktree"}, "content": {"isolation": "directory-fork"},
+         "research": {"isolation": "directory-fork"}, "office": {"isolation": "none", "apply_policy": "dry-run"}}
+OPTIONS = {  # team-config 里取值固定的设置；kind 没有规定时，缺省取第一个
+    "isolation": ("git-worktree", "directory-fork", "none"),
+    "apply_policy": ("require-review", "auto-apply", "dry-run"),
+    "files_scope_enforcement": ("advisory", "strict"),
+    "none_concurrency": ("serial", "file-parallel"),
+    "scheduling": ("dag", "parallel-force"),
+}
 MERGE, MERGER = "zz-merge", "agent-team:merger"  # 收尾也是一个任务，由内核在其余任务结束后创建
+CANDIDATE = ".agent-team/candidate.md"  # 收尾任务唯一的产出
 EXTERNAL = "external-action:"  # outputs 里登记、留到 accept 之后才执行的外部动作
 NOT_FORKED = (".git", ".agent-team", "node_modules")
 
@@ -47,8 +56,33 @@ class TaskFailed(Exception):
     """本次尝试不合格；消息会带给下一次尝试。"""
 
 
-def now():
-    return datetime.now().isoformat(timespec="microseconds")
+# ── 时间 ───────────────────────────────────────────────────
+
+
+def now(folder):
+    """文件系统此刻的时间。要和文件的修改时间比先后，不能用系统时钟：在 WSL 和网络盘上两者可能差几分钟。"""
+    with tempfile.TemporaryFile(dir=folder) as f:
+        return datetime.fromtimestamp(os.fstat(f.fileno()).st_mtime, timezone.utc).isoformat(timespec="microseconds")
+
+
+def fresh_moment(folder):
+    """一个严格晚于此前所有写入的时刻；文件时间的精度可能只有几毫秒，甚至 1 秒。"""
+    before = moment = now(folder)
+    for _ in range(3000):
+        if moment > before:
+            break
+        time.sleep(0.001)
+        moment = now(folder)
+    return moment
+
+
+def changed_since(path, moment):
+    """path 在 moment（来自 fresh_moment）之后是否写过；不存在算没有。"""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    return max(st.st_mtime, st.st_ctime) >= datetime.fromisoformat(moment).timestamp()
 
 
 # ── 任务文件 ────────────────────────────────────────────────
@@ -145,30 +179,54 @@ class Project:
         self.dir = os.path.join(self.root, ".agent-team")
         self.integrated = os.path.join(self.dir, "forks", "integrated")  # 已完成任务的产出，按项目路径存放
         readme = read_text(os.path.join(self.root, "README.md"))
-        self.kind = config_value(readme, "kind")
-        self.isolation = config_value(readme, "isolation") or ISOLATION.get(self.kind)
-        if self.isolation not in ISOLATION.values():
-            raise Refused(f"README 的 team-config 里 kind / isolation 无效：{self.kind} / {self.isolation}")
-        self.apply_policy = config_value(readme, "apply_policy") or "require-review"
-        self.strict = config_value(readme, "files_scope_enforcement") == "strict"
-        self.serial = self.isolation == "none" and config_value(readme, "none_concurrency") != "file-parallel"
-        self.ignore_deps = config_value(readme, "scheduling") == "parallel-force"
+        kind = config_value(readme, "kind")
+        config = {key: config_value(readme, key) or KINDS.get(kind, {}).get(key, allowed[0])
+                  for key, allowed in OPTIONS.items()}
+        wrong = [f"{key} 是 {value}，应为 {' / '.join(allowed)}"  # 写错的设置不能静默变成缺省值
+                 for key, value, allowed in [("kind", kind, KINDS), *((k, config[k], OPTIONS[k]) for k in OPTIONS)]
+                 if value not in allowed]
+        if wrong:
+            raise Refused("README 的 team-config 有无效设置：" + "；".join(wrong))
+        self.isolation, self.apply_policy = config["isolation"], config["apply_policy"]
+        self.strict = config["files_scope_enforcement"] == "strict"
+        self.file_parallel = self.strict and config["none_concurrency"] == "file-parallel"
+        self.ignore_deps = config["scheduling"] == "parallel-force"
         limit = config_value(readme, "max_attempts") or ""
         self.max_attempts = int(limit) if limit.isdigit() else 3
         folder = os.path.join(self.dir, "tasks")
         names = sorted(os.listdir(folder)) if os.path.isdir(folder) else []
-        self.tasks = {n[:-3]: Task(os.path.join(folder, n)) for n in names if n.endswith(".md") and n != "index.md"}
+        self.tasks = {n[:-3]: Task(os.path.join(folder, n)) for n in names
+                      if n.endswith(".md") and n != "index.md" and n[0] != "."}
         self.run = json.loads(read_text(os.path.join(self.dir, "run.json")) or "{}")
 
     def with_status(self, *statuses):
         return [t for t in self.tasks.values() if t.status in statuses]
 
+    def assigned(self, owner, agent_id):
+        """这个 agent 可能在做的任务：归它、没被别的 agent 认领、在它启动之前就开始了。
+
+        最后一条排除 retry 之前就在运行的旧 agent；没登记启动时间时不按时间排除。
+        """
+        born = self.run.get("agents", {}).get(agent_id, {}).get("at", "9")
+        return [t for t in self.with_status("in_progress")
+                if t.owner == owner and t.text("agent") in ("", agent_id) and t.text("started_at") <= born]
+
     def ready(self):
-        if self.serial and self.with_status("in_progress"):
-            return []
-        ready = [t for t in self.with_status("pending")
-                 if self.ignore_deps or all(self.tasks[d].status in SETTLED for d in t.deps)]
-        return ready[:1] if self.serial else ready
+        """现在可以启动的任务。共享工作区（none）里，写入范围可能重叠的任务不同时进行。"""
+        found, running = [], self.with_status("in_progress")
+        for t in self.with_status("pending"):
+            waiting = not self.ignore_deps and any(self.tasks[d].status not in SETTLED for d in t.deps)
+            if not waiting and not (self.isolation == "none" and any(self.may_clash(t, o) for o in running + found)):
+                found.append(t)
+        return found
+
+    def may_clash(self, a, b):
+        """两个任务的写入范围是否可能重叠：只比较通配符之前的固定前缀，宁可误判为重叠。"""
+        scopes = [write_globs(find_agent_frontmatter(self.root, t.owner) or "") for t in (a, b)]
+        if not self.file_parallel or None in scopes:
+            return True
+        heads = [[re.split(r"[*?]", glob)[0] for glob in globs] for globs in scopes]
+        return any(x.startswith(y) or y.startswith(x) for x in heads[0] for y in heads[1])
 
     def upstream(self, task):
         """全部上游，先做的在前。"""
@@ -191,17 +249,17 @@ class Project:
 
 
 def find_project(cwd):
-    """cwd 所属的项目；有多个候选时取已有任务的那个。找不到或配置无效时抛 Refused。"""
-    roots = project_candidates(cwd)
-    if not roots:
+    """cwd 所属的项目。找不到或配置无效时抛 Refused。"""
+    root = session_root(cwd)
+    if not root:
         raise Refused("找不到项目：当前目录及上级目录里没有含 team-config 的 README.md")
-    return Project(next((r for r in roots if os.path.isdir(os.path.join(r, ".agent-team", "tasks"))), roots[0]))
+    return Project(root)
 
 
 @contextlib.contextmanager
 def locked(cwd):
     """独占打开项目。多个 agent 可能同时结束，状态与 git 操作必须串行；结束时刷新看板。"""
-    tasks = safe_makedirs(find_project(cwd).root, ".agent-team", "tasks")
+    tasks = state_dir(find_project(cwd).root, "tasks")
     lock = os.open(os.path.join(os.path.dirname(tasks), ".lock"), os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o644)
     with os.fdopen(lock):
         with contextlib.suppress(ImportError):  # Windows 没有 fcntl
@@ -214,8 +272,9 @@ def locked(cwd):
 
 
 def render_index(p):
-    rows = [f"| {EMOJI.get(t.status, '❓')} {t.status} | {t.id} | {t.text('title')} | {t.owner} | "
-            f"{', '.join(t.deps) or '—'} | {t.text('attempts') or 0} | {t.quality} |" for t in p.tasks.values()]
+    cells = [(f"{EMOJI.get(t.status, '❓')} {t.status}", t.id, t.text("title"), t.owner, ", ".join(t.deps) or "—",
+              t.text("attempts") or "0", t.quality) for t in p.tasks.values()]
+    rows = ["| " + " | ".join(cell.replace("|", "\\|") for cell in row) + " |" for row in cells]
     write_text(os.path.join(p.dir, "tasks", "index.md"),
                "# 任务看板\n\n> 由 scripts/dag.py 生成，请勿手改；以各任务文件为准。\n\n"
                "| 状态 | 任务 | 标题 | 负责 | 依赖 | 尝试 | 质量 |\n|---|---|---|---|---|---|---|\n" + "\n".join(rows) + "\n")
@@ -225,7 +284,7 @@ def render_index(p):
 
 
 def git(cwd, *args, check=True):
-    done = subprocess.run(["git", "-C", cwd, *args], stdin=subprocess.DEVNULL, capture_output=True,
+    done = subprocess.run(["git", "-C", cwd, "-c", "core.quotepath=false", *args], stdin=subprocess.DEVNULL, capture_output=True,
                           encoding="utf-8", errors="replace")
     if not check:
         return done
@@ -245,14 +304,24 @@ def branch_exists(cwd, name):
     return git(cwd, "rev-parse", "-q", "--verify", f"refs/heads/{name}", check=False).returncode == 0
 
 
-def uncommitted(tree):
-    """worktree 里未提交的文件（含未跟踪），相对仓库根。"""
-    entries = iter(git(tree, "status", "--porcelain", "-z", "--untracked-files=all").split("\0"))
-    for entry in entries:
-        if entry:
-            yield entry[3:]
-            if entry[0] in "RC":  # 改名 / 复制会多带一个原路径
-                next(entries, None)
+def uncommitted(tree, untracked="all", *paths):
+    """工作树里未提交的文件，相对仓库根。改名算一删一增。"""
+    out = git(tree, "status", "--porcelain", "-z", "--no-renames", f"--untracked-files={untracked}", "--", *paths)
+    return [entry[3:] for entry in out.split("\0") if entry]
+
+
+def modified(p):
+    """主工作区里受版本控制、有未提交改动的文件。"""
+    return uncommitted(p.root, "no", ":/", ":(exclude).agent-team")
+
+
+def drop_branch(p, name, flag):
+    """删分支并把提交号记进 log，之后可以用 git branch <名字> <提交号> 找回。返回是否删掉。"""
+    tip = git(p.root, "rev-parse", name)
+    if git(p.root, "branch", "-q", flag, name, check=False).returncode:
+        return False
+    p.log(f"drop branch {name} {tip}")
+    return True
 
 
 def checkout_problem(p):
@@ -266,8 +335,8 @@ def checkout_problem(p):
         return f"主工作区当前在 {current or '游离状态'}，请先切回本轮的整合分支 {integration}"
     if not current:
         return "主工作区处于 detached HEAD，请先切到一个分支"
-    if git(p.root, "status", "--porcelain", "--untracked-files=no", "--", ":/", ":(exclude).agent-team"):
-        return "主工作区有未提交的改动，subagent 的 worktree 看不到它们；请先让用户提交或 stash"
+    if modified(p):
+        return f"主工作区有未提交的改动（{shorten(modified(p))}），subagent 的 worktree 看不到它们；请先让用户提交或 stash"
     return None
 
 
@@ -293,6 +362,8 @@ def problems(p):
             found.append(f"{t.id}: id 字段是 {t.text('id')!r}，须与文件名一致")
         if t.status not in STATUSES:
             found.append(f"{t.id}: 未知 status {t.status!r}")
+        if t.status == "done" and t.id not in p.run.get("done", []):
+            found.append(f"{t.id}: status 被手工改成了 done；改回 pending 由 next 推进，用户自己做完的用 skip")
         if not (t.text("attempts") or "0").isdigit():
             found.append(f"{t.id}: attempts 不是数字")
         if ":" not in t.owner and not (t.owner and any(  # 含冒号的是插件自带 agent
@@ -330,9 +401,7 @@ def advance(p):
     for t in p.ready():
         start(p, t)
     running = p.with_status("in_progress")
-    result = {"progress": f"{len(p.with_status(*SETTLED))}/{len(p.tasks)}"}
-    if finished:
-        result["finished"] = finished
+    result = {"progress": f"{len(p.with_status(*SETTLED))}/{len(p.tasks)}", **({"finished": finished} if finished else {})}
     calls = [dispatch_call(p, t) for t in running if not t.dispatched]
     if calls:
         result.update(action="call_agent", calls=calls,
@@ -348,34 +417,45 @@ def advance(p):
                       failed=[{"id": t.id, "owner": t.owner, "attempts": t.attempts, "error": t.text("last_error")}
                               for t in p.with_status("failed", "blocked")],
                       hint="用 mediator skill 让用户决定：retry / assign / skip / 手动接手")
+    elif not p.with_status("done"):
+        result.update(action="present", hint="任务全部跳过，没有候选。让用户决定：新增任务，或用 reject 结束本轮")
     else:
         quality = candidate_quality(p)
-        auto = p.apply_policy == "auto-apply" and quality == "passed"
+        hint = "把候选交给用户；用户明确同意后才运行 accept"
+        if p.apply_policy == "auto-apply" and quality == "passed":
+            hint = "直接运行 accept"
+        elif p.apply_policy == "dry-run":
+            hint += "。dry-run 下 accept 只结束本轮并保留成果，不合并、不覆盖、不执行对外动作"
         result.update(action="present", quality=quality, apply_policy=p.apply_policy,
-                      candidate=os.path.join(p.dir, "candidate.md"),
-                      hint="直接运行 accept" if auto else "把候选交给用户；用户明确同意后才运行 accept")
+                      candidate=os.path.join(p.root, CANDIDATE), hint=hint)
     return result
 
 
 def start(p, t):
+    if "started" not in p.run:
+        p.save_run(started=fresh_moment(p.dir))
     if t.id != MERGE and p.isolation == "git-worktree" and not p.run.get("integration"):
-        base, name = git(p.root, "branch", "--show-current"), f"agent-team/integration-{datetime.now():%Y%m%d-%H%M%S}"
+        base = git(p.root, "branch", "--show-current")
+        name = unused(f"agent-team/integration-{datetime.now():%Y%m%d-%H%M%S}", lambda n: branch_exists(p.root, n))
         git(p.root, "switch", "-q", "-c", name)
         p.save_run(base=base, integration=name)
         p.log(f"integration {name} from {base}")
     fork = make_fork(p, t) if t.id != MERGE and p.isolation == "directory-fork" else None
     t.report("pending")
     t.set(status="in_progress", attempts=t.attempts + 1, dispatched=False, agent="",
-          workspace=fork or ("" if needs_worktree(p, t) else p.root), started_at=now())
+          workspace=fork or ("" if needs_worktree(p, t) else p.root), started_at=fresh_moment(p.dir))
     t.save()
     p.log(f"start {t.id} owner={t.owner} attempt={t.attempts}")
 
 
+def unused(name, taken=os.path.lexists):
+    """name 本身；已被占用则依次试 name-2、name-3……"""
+    return next(n for n in itertools.chain([name], (f"{name}-{i}" for i in itertools.count(2))) if not taken(n))
+
+
 def make_fork(p, t):
-    """项目副本 + 已完成任务的产出。旧的一次尝试改名保留，不删。"""
-    fork = os.path.join(safe_makedirs(p.root, ".agent-team", "forks"), re.sub(r"[^\w.-]", "-", f"{t.owner}-{t.id}"))
-    if os.path.lexists(fork):
-        os.rename(fork, f"{fork}.old-{datetime.now():%H%M%S%f}")
+    """项目副本 + 已完成任务的产出。每次尝试都用新目录，之前的留到本轮结束。"""
+    fork = unused(os.path.join(state_dir(p.root, "forks"), re.sub(r"[^\w.-]", "-", f"{t.owner}-{t.id}")))
     worktrees = os.path.join(p.root, ".claude", "worktrees")
     try:
         shutil.copytree(p.root, fork, symlinks=True, ignore=lambda folder, names: [
@@ -400,6 +480,8 @@ def dispatch_call(p, t):
     lines += ["", "要求：", "- 只改工作区里的文件；任务文件由系统更新，不要改。"]
     if worktree:
         lines.append("- 完成后把改动 git commit 到当前分支，不要切换或合并分支。")
+    if p.isolation == "directory-fork" and t.id != MERGE:
+        lines.append("- 删除和改名不会带回主工作区；确有需要就写进 next_steps。")
     if p.isolation == "none" and t.id != MERGE:
         lines.append(f'- 不要执行发邮件、写日历等对外动作，在 outputs 里登记为 "{EXTERNAL} 说明"。')
     lines += ["- 最后一条消息以这个结果块结尾，outputs 逐个列出你新建或修改的文件（相对工作区的路径）：", result_format(t.id)]
@@ -429,7 +511,9 @@ def add_merge_task(p):
                              "用 `git diff 基线...HEAD` 看全部改动）",
              "directory-fork": f"{p.integrated}（只含产出文件，路径与项目内一致）",
              "none": "主工作区"}[p.isolation]
-    lines = [f"整合结果：{where}", f"候选写到：{os.path.join(p.dir, 'candidate.md')}", "", "各任务的回报："]
+    with contextlib.suppress(FileNotFoundError):  # 任务变化前写的候选已经过时
+        os.remove(os.path.join(p.root, CANDIDATE))
+    lines = [f"整合结果：{where}", f"候选写到：{os.path.join(p.root, CANDIDATE)}", "", "各任务的回报："]
     for t in others:
         detail = "；".join([*t.items("outputs"), *(f"问题：{n}" for n in t.notes)])
         lines.append(f"- {t.id}（{t.owner}）{t.text('title')}：" +
@@ -455,8 +539,7 @@ def collect(p, owner, agent_id, message, last_chance):
 
     返回需要它补正的问题；last_chance 时照单全收，由 finish 判失败并重试。
     """
-    mine = [t for t in p.with_status("in_progress")
-            if t.owner == owner and t.text("agent") in ("", agent_id)]
+    mine = p.assigned(owner, agent_id)
     if not mine:
         return None
     ids = "、".join(t.id for t in mine)
@@ -474,18 +557,24 @@ def collect(p, owner, agent_id, message, last_chance):
         return f"结果块无效，task 应为 {ids}，格式：\n{result_format(mine[0].id)}"
     t.report(result["quality"], *([v if isinstance(v, str) else json.dumps(v, ensure_ascii=False) for v in values]
                                   for values in lists))
+    agents = p.run.get("agents", {})
+    agent = {**agents.get(agent_id, {}), "task": t.id}
+    p.save_run(agents={**agents, agent_id: agent})
     t.set(agent=agent_id)
     if needs_worktree(p, t):
-        t.set(workspace=p.run.get("worktrees", {}).get(agent_id, ""))
+        t.set(workspace=agent.get("tree", ""))
     if not last_chance:
         try:
-            t.set(outputs=verify(p, t))
-            left = undeclared(p, t)
+            outputs, left = verify(p, t)
         except TaskFailed as e:
             return f"{e}\n请修正后重新给出结果块。"
         if left:
             return (f"这些文件有改动但没有列进 outputs：{shorten(left)}\n"
                     "属于成果就补进 outputs，不是就还原或删除，然后重新给出结果块。")
+        if t.id == MERGE and p.isolation == "git-worktree" and modified(p):
+            return (f"主工作区里这些受版本控制的文件有未提交的改动：{shorten(modified(p))}\n"
+                    "是你校验时产生的就还原；不是就不要动，在 notes 里写明。然后重新给出结果块。")
+        t.set(outputs=outputs)
     t.save()
     p.log(f"report {t.id} quality={t.quality} outputs={len(t.items('outputs'))}")
     return None
@@ -494,8 +583,8 @@ def collect(p, owner, agent_id, message, last_chance):
 def finish(p, t):
     """核验并整合一个已回报的任务；不合格则记一次失败。"""
     try:
-        t.set(outputs=verify(p, t))
-        left = undeclared(p, t)
+        outputs, left = verify(p, t)
+        t.set(outputs=outputs)
         if needs_worktree(p, t):
             merge_worktree(p, t)
         elif t.id != MERGE and p.isolation == "directory-fork":
@@ -503,10 +592,12 @@ def finish(p, t):
                 copy_into(t.text("workspace"), p.integrated, rel)
     except TaskFailed as e:
         return fail(p, t, str(e))
-    t.set(status="done", finished_at=now(), last_error="")
+    t.set(status="done", finished_at=now(p.dir), last_error="")
     t.save()
+    p.save_run(done=sorted({*p.run.get("done", []), t.id}))
     p.log(f"done {t.id} quality={t.quality}")
-    return {"id": t.id, "status": "done", "quality": t.quality, **({"undeclared": left} if left else {})}
+    extra = {"undeclared": left, "next_steps": t.items("next_steps")}
+    return {"id": t.id, "status": "done", "quality": t.quality, **{k: v for k, v in extra.items() if v}}
 
 
 def fail(p, t, reason):
@@ -518,61 +609,84 @@ def fail(p, t, reason):
 
 
 def verify(p, t):
-    """核验回报，返回规范化后的 outputs：文件真实存在且在工作区内、不越界、没有覆盖并行任务的成果。"""
+    """核验回报，返回 (规范化的 outputs, 改过却没声明的文件)；不合格抛 TaskFailed。
+
+    合格：产出真实存在、在工作区内、这次真的改过、没越出写入范围、没覆盖并行任务的成果。
+    """
+    if t.id == MERGE:
+        candidate = os.path.join(p.root, CANDIDATE)
+        if not os.path.isfile(candidate) or not os.path.getsize(candidate):
+            raise TaskFailed(f"没有写出候选 {candidate}")
+        return [CANDIDATE], []
     workspace = t.text("workspace")
     if needs_worktree(p, t) and not workspace:
         raise TaskFailed("没有在独立的 worktree 里运行")
     if not os.path.isdir(workspace):
         workspace = p.root  # 没有改动的 worktree 会被 Claude Code 自动移除，内容与主工作区一致
-    files = []
-    for item in t.files:
-        # 正常写相对工作区的路径；也接受绝对路径和相对项目根的写法
-        options = [os.path.realpath(os.path.join(base, item)) for base in (workspace, p.root)]
-        inside = [path for path in options if is_within(path, workspace) and path != workspace]
-        path = next((path for path in inside if os.path.exists(path)), None)
-        if not path:
-            raise TaskFailed(f"声明的产出不存在：{item}" if inside else f"声明的产出不在工作区内：{item}")
-        found = [path] if os.path.isfile(path) else [os.path.join(path, rel) for rel in files_under(path)]
-        if p.isolation != "git-worktree" and not all(os.path.getsize(f) for f in found):
-            raise TaskFailed(f"声明的产出是空文件：{item}")
-        files += [os.path.relpath(f, workspace).replace(os.sep, "/") for f in found]
-    changed = committed(p, workspace) if needs_worktree(p, t) else []
+    declared = {item: locate(p, workspace, item) for item in t.files}
+    committed, loose = changes(p, t, workspace, [f for found in declared.values() for f in found])
+    changed = committed | loose
+    idle = [item for item, found in declared.items() if not changed.intersection(found)]
+    if idle:
+        raise TaskFailed(f"声明的产出没有改动（或被 .gitignore 忽略）：{shorten(idle)}；没做完就继续做，不需要改就从 outputs 去掉")
+    files = [f for found in declared.values() for f in found if f in changed]
+    empty = [f for f in files if p.isolation != "git-worktree" and not os.path.getsize(os.path.join(workspace, f))]
+    if empty:
+        raise TaskFailed(f"声明的产出是空文件：{shorten(empty)}")
+    result = committed.union(files)
+    if "README.md" in result and settings(workspace) != settings(p.root):
+        raise TaskFailed("README.md 里的 team-config 被改动或弄丢了；它是整个项目的运行设置，请原样保留")
     globs = write_globs(find_agent_frontmatter(p.root, t.owner) or "") if p.strict else None
-    outside = [f for f in dict.fromkeys(files + changed) if globs is not None and not in_scope(f, globs)]
+    outside = sorted(f for f in result if globs is not None and not in_scope(f, globs))
     if outside:
         raise TaskFailed(f"改动超出 {t.owner} 的 files_scope.write（{', '.join(globs) or '只读'}）：{shorten(outside)}")
     if not needs_worktree(p, t):  # git 合并时自然会发现冲突
         for other in p.with_status("done"):
-            clash = set(files) & set(other.files) if other.text("finished_at") > t.text("started_at") else None
+            clash = set(files) & set(other.files) if other.text("finished_at") >= t.text("started_at") else None
             if clash:
                 raise TaskFailed(f"{shorten(sorted(clash))} 已由并行任务 {other.id} 产出；"
                                  "新的工作区里有它的版本，请在其基础上修改")
-    alive = [f for f in changed if os.path.lexists(os.path.join(workspace, f))]
-    return list(dict.fromkeys(files + alive)) + t.external
+    alive = sorted(f for f in committed if os.path.lexists(os.path.join(workspace, f)))
+    return list(dict.fromkeys(files + alive)) + t.external, sorted(loose.difference(files))
 
 
-def committed(p, workspace):
-    """任务分支相对整合分支改过的文件（含删除），相对项目根。"""
-    names = git(workspace, "diff", "--name-only", "-z", f"{git(p.root, 'rev-parse', 'HEAD')}...HEAD").split("\0")
-    top = git_location(workspace).top
-    return [os.path.relpath(os.path.join(top, n), workspace).replace(os.sep, "/") for n in names if n]
+def settings(folder):
+    """README 里 team-config 的各行设置，用来判断有没有被改动。"""
+    lines = team_config(read_text(os.path.join(folder, "README.md"))).splitlines()
+    return [line.split() for line in lines if re.match(r"[ \t-]*\w+:", line)]
 
 
-def undeclared(p, t):
-    """工作区里改过、却不会进入整合结果的文件。"""
-    workspace = t.text("workspace")
+def locate(p, workspace, item):
+    """声明的一条产出对应的文件，相对工作区；目录展开成其中的文件。"""
+    # 正常写相对工作区的路径；也接受绝对路径和相对项目根的写法
+    options = [os.path.realpath(os.path.join(base, item)) for base in (workspace, p.root)]
+    inside = [path for path in options if is_within(path, workspace) and path != workspace]
+    path = next((path for path in inside if os.path.exists(path)), None)
+    if not path:
+        raise TaskFailed(f"声明的产出不存在：{item}" if inside else f"声明的产出不在工作区内：{item}")
+    found = [path] if os.path.isfile(path) else [os.path.join(path, rel) for rel in files_under(path)]
+    return [relative(f, workspace) for f in found]
+
+
+def changes(p, t, workspace, declared):
+    """本次尝试改过的文件，分成 (已提交的, 没提交的)，相对工作区。
+
+    共享工作区里分不清是谁改的，只看声明的文件在本轮里有没有动过。
+    """
     if needs_worktree(p, t):
-        if not os.path.isdir(workspace):
-            return []
-        top = git_location(workspace).top
-        changed = [os.path.relpath(os.path.join(top, n), workspace).replace(os.sep, "/") for n in uncommitted(workspace)]
-    elif t.id != MERGE and p.isolation == "directory-fork":
-        since = datetime.fromisoformat(t.text("started_at")).timestamp()
-        stats = ((rel, os.lstat(os.path.join(workspace, rel))) for rel in files_under(workspace, NOT_FORKED))
-        changed = [rel for rel, st in stats if max(st.st_mtime, st.st_ctime) > since]
-    else:
-        return []
-    return sorted(set(changed) - set(t.files))
+        if workspace == p.root:
+            return set(), set()
+        top, base = git_location(workspace).top, git(p.root, "rev-parse", "HEAD")
+        names = git(workspace, "diff", "--name-only", "--no-renames", "-z", f"{base}...HEAD").split("\0")
+        return tuple({relative(os.path.join(top, n), workspace) for n in group if n}
+                     for group in (names, uncommitted(workspace)))
+    isolated = p.isolation == "directory-fork"
+    files, since = (files_under(workspace, NOT_FORKED), t.text("started_at")) if isolated else (declared, p.run["started"])
+    return set(), {f for f in files if changed_since(os.path.join(workspace, f), since)}
+
+
+def relative(path, folder):
+    return os.path.relpath(path, folder).replace(os.sep, "/")
 
 
 def merge_worktree(p, t):
@@ -580,16 +694,18 @@ def merge_worktree(p, t):
     tree = t.text("workspace")
     if not os.path.isdir(tree):
         return
-    if t.files:
-        added = git(tree, "add", "-A", "--", *t.files, check=False)
-        if added.returncode:
-            raise TaskFailed(f"产出无法提交：{added.stderr.strip()}")
-    if git(tree, "diff", "--cached", "--quiet", check=False).returncode:
-        done = git_commit(tree, "commit", "-q", "-m", f"{t.id}: {t.text('title')}", check=False)
+    literal = "--literal-pathspecs"  # 文件名里的 [ * : 不当通配符
+    if t.files and git(tree, literal, "status", "--porcelain", "--", *t.files):
+        done = git(tree, literal, "add", "-A", "--", *t.files, check=False)
+        if not done.returncode:  # 只提交声明的文件；agent 暂存了却没声明的不带进来
+            done = git_commit(tree, literal, "commit", "-q", "-m", f"{t.id}: {t.text('title')}", "--", *t.files,
+                              check=False)
         if done.returncode:
             raise TaskFailed(f"产出无法提交：{(done.stderr or done.stdout).strip()}")
-    merged = git_commit(p.root, "merge", "--no-ff", "-q", "-m", f"agent-team: {t.id} {t.text('title')}",
-                        git(tree, "rev-parse", "HEAD"), check=False)
+    # 用 git 惯用的说法，commitlint 之类的检查默认放行
+    merged = git_commit(p.root, "merge", "--no-ff", "-q", "-m",
+                        f"Merge {t.id} into {p.run['integration']}\n\n{t.text('title')}", git(tree, "rev-parse", "HEAD"),
+                        check=False)
     if merged.returncode:
         clash = git(p.root, "diff", "--name-only", "--diff-filter=U").splitlines()
         git(p.root, "merge", "--abort", check=False)
@@ -603,7 +719,7 @@ def files_under(folder, skip=()):
     found = []
     for base, dirs, names in os.walk(folder):
         dirs[:] = [d for d in dirs if d not in skip]
-        found += [os.path.relpath(os.path.join(base, n), folder).replace(os.sep, "/") for n in names]
+        found += [relative(os.path.join(base, n), folder) for n in names]
     return sorted(found)
 
 
@@ -644,51 +760,61 @@ def reset(p, ids, status, **values):
 
 
 def accept(p, force):
-    if not p.tasks or any(t.status not in SETTLED for t in p.tasks.values()):
-        raise Refused("没有可接受的候选：先运行 next 完成本轮任务")
-    quality = candidate_quality(p)
-    if quality != "passed" and not force:
-        raise Refused(f"候选质量是 {quality}；用户看过问题并明确接受后，才能加 --force")
-    history = new_history(p)
-    result = {"git-worktree": accept_branch, "directory-fork": accept_files}.get(
-        p.isolation, lambda *args: {})(p, force, history)
+    if not p.with_status("done") or any(t.status not in SETTLED for t in p.tasks.values()):
+        raise Refused("没有可接受的候选：先运行 next 完成本轮任务；任务全部跳过时用 reject 结束本轮")
+    quality, edited = candidate_quality(p), [] if p.apply_policy == "dry-run" else edited_since_start(p)
+    concerns = [f"候选质量是 {quality}"] if quality != "passed" else []
+    if edited:
+        concerns.append(f"主工作区的这些文件在本轮开始后被改过，会被覆盖（旧版有备份）：{shorten(edited)}")
+    if concerns and not force:  # --force 会越过全部理由，所以要一次说全
+        raise Refused("；".join(concerns) + "。用户看过并明确接受后，才能加 --force")
+    history = unused(os.path.join(p.dir, "history", f"{datetime.now():%Y%m%d-%H%M%S}"))
+    result = {"git-worktree": accept_branch, "directory-fork": accept_files}.get(p.isolation, lambda *_: {})(p, history)
     external = [item for t in p.with_status("done") for item in t.external]
     if external:
-        result.update(external_actions=external, apply_policy=p.apply_policy,
-                      hint="apply_policy 为 dry-run 时只列给用户看；否则逐条征得用户同意后执行")
+        result.update(external_actions=external, external_hint="dry-run：只列给用户看，不执行" if p.apply_policy == "dry-run"
+                      else "逐条征得用户同意后执行")
     return close(p, history, "accept", result)
 
 
-def accept_branch(p, force, history):
+def accept_branch(p, history):
     problem = checkout_problem(p)
     if problem:
         raise Refused(problem)
     base, integration = p.run.get("base"), p.run.get("integration")
     if not integration:
         return {}
+    if p.apply_policy == "dry-run":
+        cleaned = remove_worktrees(p, "-d")  # 趁还在整合分支上：任务分支都已并入它，可以安全删除
+        git(p.root, "switch", "-q", base)
+        return {"back_on": base, "branch": integration, **cleaned,
+                "hint": f"dry-run：没有合并，成果在 {integration}；要采用就 git merge {integration}，不要就删掉它"}
     titles = "\n".join(f"- {t.id} {t.text('title')}" for t in p.with_status("done") if t.id != MERGE)
     git(p.root, "switch", "-q", base)
-    merged = git_commit(p.root, "merge", "--no-ff", "-q", "-m", f"agent-team: 合并本轮成果\n\n{titles}", integration,
-                        check=False)
+    merged = git_commit(p.root, "merge", "--no-ff", "-q", "-m", f"Merge {integration} into {base}\n\n{titles}",
+                        integration, check=False)
     if merged.returncode:
         clash = git(p.root, "diff", "--name-only", "--diff-filter=U").splitlines()
         git(p.root, "merge", "--abort", check=False)
         git(p.root, "switch", "-q", integration)
         raise Refused(f"{base} 在此期间有了新提交，合并冲突：{shorten(clash)}。请在整合分支上合并 {base} 并解决冲突、"
                       "重新验证后再 accept" if clash else f"合并到 {base} 失败：{(merged.stderr or merged.stdout).strip()}")
-    git(p.root, "branch", "-q", "-d", integration, check=False)
+    drop_branch(p, integration, "-d")
     return {"merged_into": base, **remove_worktrees(p, "-d")}
 
 
-def accept_files(p, force, history):
+def edited_since_start(p):
+    """本轮开始后在主工作区被改过、accept 时会被覆盖的文件。"""
+    return [rel for rel in files_under(p.integrated) if changed_since(os.path.join(p.root, rel), p.run["started"])]
+
+
+def accept_files(p, history):
+    if p.apply_policy == "dry-run":
+        outputs = keep_outputs(p, history, "outputs")
+        remove_forks(p)
+        return {"outputs": outputs, "hint": "dry-run：没有改动主工作区，成果在 outputs；要采用就把里面的文件复制过去"} if outputs else {}
     files = files_under(p.integrated)
     replaced = [rel for rel in files if os.path.lexists(plain_path(p.root, rel))]  # 先全部检查，再动手
-    started = min((t.text("started_at") for t in p.with_status("done") if t.files), default="")
-    edited = [rel for rel in replaced
-              if datetime.fromtimestamp(os.stat(os.path.join(p.root, rel)).st_mtime).isoformat() > started]
-    if edited and not force:
-        raise Refused(f"主工作区的这些文件在本轮开始后被改过：{shorten(edited)}。"
-                      "用户确认覆盖后加 --force（旧版会备份）")
     for rel in replaced:
         copy_into(p.root, os.path.join(history, "replaced"), rel)
     for rel in files:
@@ -697,34 +823,55 @@ def accept_files(p, force, history):
     return {"applied": files, **({"backup": os.path.join(history, "replaced")} if replaced else {})}
 
 
-def reject(p):
+def keep_outputs(p, history, name):
+    """把已完成任务的产出移进归档，返回新位置；没有则返回 None。"""
+    if not os.path.isdir(p.integrated):
+        return None
+    target = os.path.join(state_dir(p.root, *relative(history, p.dir).split("/")), name)
+    os.rename(p.integrated, target)
+    return target
+
+
+def reject(p, force):
+    running = [t.id for t in p.with_status("in_progress") if t.dispatched and t.quality == "pending"]
+    if running and not force:
+        raise Refused(f"{'、'.join(running)} 的 agent 可能还在运行；确认都已停止后加 --force")
+    history = unused(os.path.join(p.dir, "history", f"{datetime.now():%Y%m%d-%H%M%S}"))
     result, base, integration = {}, p.run.get("base"), p.run.get("integration")
     if integration:
-        if branch_exists(p.root, integration):
-            if git(p.root, "branch", "--show-current") == integration:
-                problem = checkout_problem(p)
-                if problem:
-                    raise Refused(problem)
-                git(p.root, "switch", "-q", base)
-            git(p.root, "branch", "-q", "-D", integration)
+        exists = branch_exists(p.root, integration)
+        if exists and git(p.root, "branch", "--show-current") == integration:
+            problem = checkout_problem(p)
+            if problem:
+                raise Refused(problem)
+            git(p.root, "switch", "-q", base)
         result = {"back_on": base, **remove_worktrees(p, "-D")}
+        if exists:
+            drop_branch(p, integration, "-D")
+    discarded = keep_outputs(p, history, "discarded")  # 用户改主意时还找得回来
+    if discarded:
+        result["discarded"] = discarded
     remove_forks(p)
     snapshots = os.path.join(p.dir, "snapshots")
     if p.isolation == "none" and os.path.isdir(snapshots):
         result.update(snapshots=snapshots, hint="产物已写在主工作区；要还原请按各目录的 MANIFEST.jsonl 复制回去")
-    return close(p, new_history(p), "reject", result)
+    return close(p, history, "reject", result)
 
 
 def remove_worktrees(p, flag):
-    """移除本轮的 worktree 和分支；有未提交内容的、未合并的都保留并报告。"""
+    """移除本轮的 worktree 和分支。有未提交内容的、没并入的、不确定属于本轮又有自己提交的，都保留并报告。"""
     kept = []
-    for tree in p.run.get("worktrees", {}).values():
+    for agent in p.run.get("agents", {}).values():
+        tree = agent.get("tree", "")
         if not os.path.isdir(tree):
             continue
         branch = git(tree, "branch", "--show-current", check=False).stdout.strip()
-        if git(p.root, "worktree", "remove", git_location(tree).top, check=False).returncode:
+        # 同类型的 agent 也可能在做和本轮无关的事；回报过任务的才确定属于本轮
+        unknown = "task" not in agent and git(tree, "rev-list", "-n1", "HEAD", "--not", f"--exclude={branch}", "--branches",
+                                              "--remotes")
+        if unknown or git(p.root, "worktree", "remove", git_location(tree).top, check=False).returncode:
             kept.append(tree)
-        elif branch and git(p.root, "branch", "-q", flag, branch, check=False).returncode:
+        elif branch and not drop_branch(p, branch, flag):
             kept.append(branch)
     return {"kept": kept} if kept else {}
 
@@ -735,21 +882,14 @@ def remove_forks(p):
         shutil.rmtree(forks)
 
 
-def new_history(p):
-    """本轮的归档目录：按时间排序，且不与已有的重名。"""
-    base = os.path.join(p.dir, "history", f"{datetime.now():%Y%m%d-%H%M%S}")
-    return next(path for path in itertools.chain([base], (f"{base}-{n}" for n in itertools.count(2)))
-                if not os.path.lexists(path))
-
-
 def close(p, history, decision, result):
     """归档本轮记录，让下一轮从空白开始；evidence / snapshots / log 保留在原处。"""
-    safe_makedirs(p.root, *os.path.relpath(history, p.root).split(os.sep))
+    state_dir(p.root, *relative(history, p.dir).split("/"))
     p.save_run(decision=decision)
     for name in ("tasks", "candidate.md", "run.json"):
         if os.path.lexists(os.path.join(p.dir, name)):
             os.rename(os.path.join(p.dir, name), os.path.join(history, name))
-    p.log(f"{decision} → {os.path.relpath(history, p.root)}")
+    p.log(f"{decision} → {relative(history, p.root)}")
     return {"action": "closed", "decision": decision, "history": history, **result}
 
 
@@ -776,12 +916,13 @@ def main(argv):
             return reset(p, args[:1], "pending", owner=args[1])
         if command == "accept" and args in ([], ["--force"]):
             return accept(p, bool(args))
-        if command == "reject" and not args:
-            return reject(p)
+        if command == "reject" and args in ([], ["--force"]):
+            return reject(p, bool(args))
     raise Refused(__doc__)
 
 
 if __name__ == "__main__":
+    os.environ["CLAUDE_PROJECT_DIR"] = os.getcwd()  # 命令行以当前目录为准；hook 里由 Claude Code 给出会话目录
     try:
         print(json.dumps(main(sys.argv[1:]), ensure_ascii=False, indent=1))
     except (Refused, OSError, ValueError) as error:

@@ -14,7 +14,7 @@ description: agent-team 人机协调。当调度内核返回 escalate（任务�
    - 哪个任务停了，为什么（把 `error` 翻译成人话）
    - 影响：`blocked` 里的下游任务
    - 选项，推荐的放第一
-3. 按用户的选择运行（`D` 代表 `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/dag.py"`）：
+3. 按用户的选择运行（`D` 代表 `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/dag.py"`，运行时会请用户授权）：
 
 | 选择 | 命令 | 说明 |
 |---|---|---|

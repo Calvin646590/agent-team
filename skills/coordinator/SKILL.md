@@ -38,7 +38,7 @@ context:
 
 ### 1. 读配置 + 校验
 - `.agent-team/tasks/` 里已有任务文件 → 上一轮还没 accept / reject，先问用户继续（resume）还是放弃（reject），不要混进新任务
-- 用 Bash 确认 `.claude/agents/` 存在且非空；否则报 `NoAgentsDir` 错误 + 提示用户手动创建该目录并按 agent-team README 示例添加业务 agent md 文件（`/agent-team init` 命令尚未实现）
+- 确认 `.claude/agents/` 存在且非空；否则报 `NoAgentsDir` 错误 + 提示用户手动创建该目录并按 agent-team README 示例添加业务 agent md 文件（`/agent-team init` 命令尚未实现）
 - **完整读取** `.claude/agents/` 所有 agent md 文件（frontmatter + 内容，按文件名排序后存入工作上下文）；步骤 3 hash 比对、步骤 4-5 规则/LLM 判断均使用此数据——**只读一次，不重复 IO**
 - 读 README 的 `team-config`（kind / mode_default / derivation_rules / retry / files_scope_enforcement 等）并规范化；缺失或非法报 `InvalidConfig` + 指出字段
 
