@@ -3,6 +3,7 @@
 
 主会话只负责拆任务和派 agent。在项目目录内运行：
 
+  dag.py check                开工前检查配置、git 状态和业务 agent 定义；只读
   dag.py next                 推进一步：收下已回报的任务、启动就绪的任务，输出接下来该做的事
   dag.py fail <id> <原因>      agent 已停止却没有有效回报：记一次失败，并自动重试
   dag.py retry <id>...        重试次数清零，重新排队
@@ -26,7 +27,7 @@ import time
 from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "hooks"))
-from _common import (FRONTMATTER, append_line, config_value, copy_base, find_agent_frontmatter,  # noqa: E402
+from _common import (FRONTMATTER, agent_definitions, append_line, config_value, find_agent_frontmatter,  # noqa: E402
                      git_location, in_scope, is_within, read_text, session_root, split_items, state_dir, team_config,
                      write_globs, yaml_items)
 
@@ -44,6 +45,7 @@ OPTIONS = {  # team-config 里取值固定的设置；kind 没有规定时，缺
 }
 MERGE, MERGER = "zz-merge", "agent-team:merger"  # 收尾也是一个任务，由内核在其余任务结束后创建
 CANDIDATE = ".agent-team/candidate.md"  # 收尾任务唯一的产出
+INIT = "/agent-team:agent-team init"
 EXTERNAL = "external-action:"  # outputs 里登记、留到 accept 之后才执行的外部动作
 NOT_FORKED = (".git", ".agent-team", "node_modules")
 
@@ -179,6 +181,8 @@ class Project:
         self.dir = os.path.join(self.root, ".agent-team")
         self.integrated = os.path.join(self.dir, "forks", "integrated")  # 已完成任务的产出，按项目路径存放
         readme = read_text(os.path.join(self.root, "README.md"))
+        self.roles = [role for roles in re.findall(r"(?m)^[ \t-]*roles:(.*(?:\n[ \t]+-[ \t]+[^:\n]+$)*)", team_config(readme))
+                      for role in yaml_items(roles)]  # derivation_rules 会派的角色
         kind = config_value(readme, "kind")
         config = {key: config_value(readme, key) or KINDS.get(kind, {}).get(key, allowed[0])
                   for key, allowed in OPTIONS.items()}
@@ -252,7 +256,7 @@ def find_project(cwd):
     """cwd 所属的项目。找不到或配置无效时抛 Refused。"""
     root = session_root(cwd)
     if not root:
-        raise Refused("找不到项目：当前目录及上级目录里没有含 team-config 的 README.md")
+        raise Refused(f"找不到项目：当前目录及上级目录里没有含 team-config 的 README.md。还没配置就先运行 {INIT}")
     return Project(root)
 
 
@@ -350,7 +354,37 @@ def sync_worktree(p, tree):
         git(tree, "reset", "-q", "--keep", head)
 
 
-# ── 推进 ───────────────────────────────────────────────────
+# ── 检查 ───────────────────────────────────────────────────
+
+
+def missing_fields(front):
+    """agent 定义缺的必填字段；缺任何一个，Claude Code 都不会加载它。空引号、只有注释也算缺，写在下一行不算。"""
+    value = r"""[ \t]*(?:\r?\n[ \t]+)?(?:"[ \t]*[^"\s]|'[ \t]*[^'\s]|[^"'#\s])"""
+    return [key for key in ("name", "description") if not re.search(f"(?m)^{key}:{value}", front)]
+
+
+def usable_agent(p, name):
+    """name 是不是能派的 agent：定义在项目或用户目录里且 Claude Code 会加载；含冒号的来自插件，无从核对。"""
+    fronts = [find_agent_frontmatter(root, name) for root in (p.root, os.path.expanduser("~"))]
+    return ":" in name or any(front is not None and not missing_fields(front) for front in fronts)
+
+
+def check(p):
+    """开工前的体检，把会在中途才暴露的问题一次说清。"""
+    agents, found = {}, []
+    for path, name, front in agent_definitions(p.root):
+        missing = missing_fields(front)
+        if missing:
+            found.append(f"{os.path.relpath(path, p.root)} 缺 {'、'.join(missing)}，Claude Code 不会加载它")
+        else:
+            globs = write_globs(front)
+            agents.setdefault(name, "不限" if globs is None else globs or "只读")
+    if not agents:
+        found.append(f".claude/agents/ 里没有可用的业务 agent，至少要有一个；可以运行 {INIT} 创建")
+    found += [f"derivation_rules 里的 {role} 没有对应的 agent" for role in dict.fromkeys(p.roles) if not usable_agent(p, role)]
+    checkout = checkout_problem(p) if p.isolation == "git-worktree" else None
+    return {"isolation": p.isolation, "apply_policy": p.apply_policy, "files_scope_enforcement": "strict" if p.strict else "advisory",
+            "agents": agents, "problems": found + ([checkout] if checkout else [])}
 
 
 def problems(p):
@@ -366,9 +400,8 @@ def problems(p):
             found.append(f"{t.id}: status 被手工改成了 done；改回 pending 由 next 推进，用户自己做完的用 skip")
         if not (t.text("attempts") or "0").isdigit():
             found.append(f"{t.id}: attempts 不是数字")
-        if ":" not in t.owner and not (t.owner and any(  # 含冒号的是插件自带 agent
-                find_agent_frontmatter(root, t.owner) is not None for root in (p.root, os.path.expanduser("~")))):
-            found.append(f"{t.id}: owner {t.owner!r} 在 .claude/agents/ 里没有定义")
+        if not usable_agent(p, t.owner):
+            found.append(f"{t.id}: owner {t.owner!r} 在 .claude/agents/ 里没有可用的定义（name 和 description 必填）")
         found += [f"{t.id}: 依赖的 {d} 不存在" for d in t.deps if d not in p.tasks]
     if found:
         return found
@@ -386,6 +419,9 @@ def problems(p):
         visit(task_id)
     checkout = checkout_problem(p) if p.isolation == "git-worktree" and p.tasks else None
     return found + [checkout] if checkout else found
+
+
+# ── 推进 ───────────────────────────────────────────────────
 
 
 def advance(p):
@@ -898,6 +934,8 @@ def close(p, history, decision, result):
 
 def main(argv):
     command, *args = argv or [""]
+    if command == "check" and not args:
+        return check(find_project(os.getcwd()))
     with locked(os.getcwd()) as p:
         if command == "next" and not args:
             return advance(p)

@@ -167,21 +167,22 @@ def copy_base(path, root):
     return None
 
 
-def find_agent_frontmatter(root, agent_type):
-    """按 frontmatter 的 name（缺省用文件名）找 agent 定义；从项目根向上找到仓库根为止。"""
+def agent_definitions(root):
+    """.claude/agents/ 里的定义：(路径, 名字, frontmatter)。从项目根向上到仓库根为止，近的在前；没写 name 时用文件名。"""
     here = git_location(root)
     for folder in parents(root):
         for sub, _, files in os.walk(os.path.join(folder, ".claude", "agents")):
-            for filename in sorted(files):
-                if not filename.endswith(".md"):
-                    continue
-                front = parse_frontmatter(read_text(os.path.join(sub, filename)))
+            for path in (os.path.join(sub, n) for n in sorted(files) if n.endswith(".md") and n[0] != "."):
+                front = parse_frontmatter(read_text(path))
                 name = re.search(r"(?m)^name:[ \t]*[\"']?([^\"'#\r\n]+)", front)
-                if (name.group(1).strip() if name else filename[:-3]) == agent_type:
-                    return front
+                yield path, name.group(1).strip() if name else os.path.basename(path)[:-3], front
         if not here or folder == here.top:
-            return None
-    return None
+            return
+
+
+def find_agent_frontmatter(root, agent_type):
+    """项目里名为 agent_type 的 agent 的 frontmatter，没有则返回 None。"""
+    return next((front for _, name, front in agent_definitions(root) if name == agent_type), None)
 
 
 # ── files_scope ─────────────────────────────────────────────

@@ -30,19 +30,14 @@ git-worktree 隔离下，合并前会按 git 里的真实改动复核，越界�
 
 ## 安装
 
-需要 `git` 和 Python 3.9 以上（只用标准库）。
-
-将 `agent-team.zip` 上传到 Claude Code 插件管理界面（本地上传）。安装后通过以下入口使用：
+需要 `git` 和 Python 3.9 以上（只用标准库）。在 Claude Code 里依次运行：
 
 ```
-/agent-team:agent-team start <任务描述>
+/plugin marketplace add Calvin646590/agent-team
+/plugin install agent-team@agent-team
 ```
 
-或通过用户级 `/team` 快捷命令（若已配置 `~/.claude/commands/team.md`）：
-
-```
-/team start <任务描述>
-```
+装好后新开一个会话即可使用。
 
 ---
 
@@ -50,7 +45,13 @@ git-worktree 隔离下，合并前会按 git 里的真实改动复核，越界�
 
 ### 1. 配置项目
 
-在项目根目录 `README.md` 中添加 `team-config` 块：
+```
+/agent-team:agent-team init
+```
+
+它会看一遍项目，提议场景和角色，你确认后写好 `team-config` 和业务 agent，再检查一遍。完成后**新开一个会话**，新建的 agent 才会生效。
+
+也可以手动配置。在项目根目录 `README.md` 中添加 `team-config` 块：
 
 ````markdown
 ## team-config
@@ -87,7 +88,7 @@ retry:
 
 ### 2. 定义业务 agent
 
-在 `.claude/agents/` 目录下为每个角色建一个 md 文件：
+在 `.claude/agents/` 目录下为每个角色建一个 md 文件，`name` 和 `description` 必填：
 
 ```markdown
 ---
@@ -106,6 +107,7 @@ triggers:
 ```
 
 strict 模式下 `write: []` 表示只读；完全不写 `files_scope.write` 则不限制。
+不用写怎么汇报：派发时会附上结果格式。也不要让 agent 自己改 `.agent-team/tasks/` 里的任务文件，那由系统维护。
 
 ### 3. 启动任务
 
@@ -130,6 +132,7 @@ development 项目开始前请先提交或 stash 手头的改动：agent 在独�
 
 | 命令 | 说明 |
 |------|------|
+| `/agent-team:agent-team init [场景]` | 给新项目写好配置和业务 agent |
 | `/agent-team:agent-team start <任务>` | 启动完整流程：拆任务 → 派 agent → 收尾校验 |
 | `/agent-team:agent-team status` | 查看各任务进度 |
 | `/agent-team:agent-team accept` | 接受候选，让改动生效 |
@@ -138,13 +141,11 @@ development 项目开始前请先提交或 stash 手头的改动：agent 在独�
 | `/agent-team:agent-team mode commander` | 派生方案、任务拆分、合并前都先给你确认 |
 | `/agent-team:agent-team mode observer` | 仅失败和合并前询问 |
 
-> 若已配置 `~/.claude/commands/team.md` 快捷入口，可用 `/team <子命令>` 替代上述所有命令。
-
 ### 权限
 
-- **自动放行**：推进任务的 `dag.py next` 和 `dag.py fail`，否则每完成一个任务都要你点一次允许。它们只改动本轮的隔离工作区和状态
+- **自动放行**：推进任务的 `dag.py next` 和 `dag.py fail`（只改动本轮的隔离工作区和状态），以及只读的 `dag.py check`。否则每完成一个任务都要你点一次允许
 - **不自动放行**：`accept` / `reject` / `retry` / `skip` / `assign`，这些该由你决定，default 和 acceptEdits 模式下会弹出授权提示。例外：你设置了 `apply_policy: auto-apply` 时，`accept` 也自动放行
-- **直接拦下**：子 agent 运行调度命令
+- **直接拦下**：子 agent 运行调度命令，或修改 `.agent-team/` 里的任务和状态文件
 - **照你的设置**：agent 写文件、跑命令，和平时一样按你的权限模式询问。任务多时建议用 acceptEdits 或 auto 模式
 
 你自己设置的 deny / ask 规则始终优先。

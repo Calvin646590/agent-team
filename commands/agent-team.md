@@ -1,6 +1,6 @@
 ---
-description: agent-team 强制入口。/agent-team start <任务> 走 Coordinator → Scheduler → Merger 全流程（不许自己直接做）；还支持 status / mode / accept / reject / resume。
-argument-hint: start <任务描述> | status | mode <commander|observer> | accept | reject | resume
+description: agent-team 强制入口。/agent-team start <任务> 走 Coordinator → Scheduler → Merger 全流程（不许自己直接做）；还支持 init / status / mode / accept / reject / resume。
+argument-hint: init [kind] | start <任务描述> | status | mode <commander|observer> | accept | reject | resume
 allowed-tools: [Read, Glob, Grep, Agent, Skill, "Edit(.agent-team/**)"]
 ---
 
@@ -9,6 +9,17 @@ allowed-tools: [Read, Glob, Grep, Agent, Skill, "Edit(.agent-team/**)"]
 用户**显式要求**用 agent-team 框架。本次参数：`$ARGUMENTS`，按第一个词处理。
 
 下文的 `D` 代表 `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/dag.py"`，在项目目录内运行。它输出 `error` 时，把原因告诉用户并按它处理，不要绕过它手动操作。需要用户决定的命令（accept / reject / retry / skip / assign）会弹出授权提示，这是有意的。
+
+## `init [kind]`
+给还没配置的项目写好 `team-config` 和业务 agent。先看项目、再提方案，用户确认后才动手：
+
+1. 读 README、目录结构和 `package.json` 之类的文件，判断 `kind`（带了参数就用参数）：`development` 写代码 / `content` 写内容 / `research` 调研 / `office` 办公。
+2. 提议 2–4 个角色，每个一句话职责和写入范围（`files_scope.write`）。范围按项目真实的目录来定，互不重叠，合起来覆盖要产出的文件；只读的角色写 `[]`。已有的 agent 直接沿用。
+3. 用户确认后再写，格式照 `${CLAUDE_PLUGIN_ROOT}/README.md` 的"快速开始"：
+   - README 末尾追加 `team-config` 代码块，没有 README 就新建；已有 `team-config` 就不动
+   - 每个角色一个 `.claude/agents/<name>.md`，`name` 和 `description` 必填，正文写清职责、风格和不做什么；同名文件不覆盖
+4. 运行 `D check`，按 `problems` 修到没有为止。development 还要请用户先提交这些文件。
+5. 告诉用户：**新开一个会话**后用 `start` 开始。新建的 agent 在当前会话里用不了。
 
 ## `start <任务描述>`
 
@@ -42,4 +53,4 @@ allowed-tools: [Read, Glob, Grep, Agent, Skill, "Edit(.agent-team/**)"]
 
 ---
 
-无参数或无法识别时，提示用法：`/agent-team start <任务> | status | mode <commander|observer> | accept | reject | resume`。
+无参数或无法识别时，提示用法：`/agent-team init [kind] | start <任务> | status | mode <commander|observer> | accept | reject | resume`。

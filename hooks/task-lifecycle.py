@@ -17,11 +17,11 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts"))
 import dag  # noqa: E402
-from _common import find_project_root  # noqa: E402  dag 已把 hooks/ 加进 sys.path
+from _common import copy_base, find_project_root  # noqa: E402  dag 已把 hooks/ 加进 sys.path
 
 SCRIPT = os.path.abspath(dag.__file__)
 # 免授权的命令，参数只接受不会被 shell 展开的写法
-STEP = re.compile(r'''python3 ("?)%s\1 (next|accept|fail [\w.-]+ ("[^"$`\\!]*"|'[^']*'))''' % re.escape(SCRIPT))
+STEP = re.compile(r'''python3 ("?)%s\1 (next|check|accept|fail [\w.-]+ ("[^"$`\\!]*"|'[^']*'))''' % re.escape(SCRIPT))
 
 
 def decide(decision, reason):
@@ -85,7 +85,7 @@ def register_agent(payload):
         agents = p.run.get("agents", {})
         if payload["agent_id"] in agents:  # 被恢复的旧 agent，工作区保持原样
             return None
-        tree = dag.copy_base(os.path.realpath(payload["cwd"]), p.root) if p.isolation == "git-worktree" else None
+        tree = copy_base(os.path.realpath(payload["cwd"]), p.root) if p.isolation == "git-worktree" else None
         p.save_run(agents={**agents, payload["agent_id"]: {"at": dag.now(p.dir), "tree": tree or ""}})
         if not tree:
             return None

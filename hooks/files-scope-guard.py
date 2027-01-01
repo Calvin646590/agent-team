@@ -3,7 +3,8 @@
 agent-team 写入守卫（ADR-0019 / 0043 / 0057）。
 PreToolUse hook（matcher: Write|Edit|NotebookEdit），只约束 subagent，不约束主会话。
 
-1. 工作区：directory-fork 任务执行期间，agent 只能写自己的 fork，不能直接改主工作区（任何模式下都生效）。
+1. 工作区：执行任务的 agent 只能写自己的工作区（directory-fork 是那份 fork，office 是主工作区），
+   并且不能改 .agent-team/ 里由内核维护的任务状态、快照和记录（不论是否 strict）。Merger 只能写其中的 candidate.md。
 2. files_scope：README team-config 显式 `files_scope_enforcement: strict` 时，
    写目标须匹配 .claude/agents/ 里该 agent 的 files_scope.write，否则 deny。
 
@@ -83,10 +84,17 @@ def main():
     if root is None:
         allow()  # 找不到带 team-config 的项目根 → 无从判断，放行
 
-    real = os.path.realpath(os.path.join(cwd, target))
+    real, home = os.path.realpath(os.path.join(cwd, target)), os.path.realpath(root)
+    state = os.path.join(home, ".agent-team")
     spaces = assigned_workspaces(root, agent_type, payload.get("agent_id"))
-    if spaces and is_within(real, os.path.realpath(root)) and not any(is_within(real, w) for w in spaces):
-        deny(f"agent-team: '{agent_type}' 的工作区是 {'、'.join(spaces)}，请改写那里的副本，不要直接改 {real}")
+    mine = [w for w in spaces if is_within(real, w)]
+    own = any(is_within(w, state) for w in mine) or (  # fork 建在 .agent-team/ 里；Merger 的候选也写在那里
+        agent_type == dag.MERGER and real == os.path.join(state, "candidate.md"))
+    if mine and is_within(real, state) and not own:
+        deny(f"agent-team: {real} 由系统维护，不要改。产出、质量和问题写进最后一条消息的结果块，格式见派发说明")
+    if spaces and not mine and is_within(real, home):
+        deny(f"agent-team: '{agent_type}' 的工作区是 {'、'.join(spaces)}，请改写那里的副本，不要直接改 {real}；"
+             "任务文件由系统维护，结果写进最后一条消息的结果块")
 
     if config_value(read_text(os.path.join(root, "README.md")), "files_scope_enforcement") != "strict":
         allow()  # advisory / 缺省 → 放行

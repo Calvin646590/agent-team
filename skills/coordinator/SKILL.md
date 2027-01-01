@@ -1,6 +1,6 @@
 ---
 name: coordinator
-description: agent-team 入口与派生决策中枢。当用户在含 `.claude/agents/` 的项目里用自然语言发起一个需要多角色协作的任务（如"用 team 加个 X 功能"、"让团队做 X"），或运行 /team start，加载本 skill 到主会话扮演 Coordinator。
+description: agent-team 入口与派生决策中枢。当用户在含 `.claude/agents/` 的项目里用自然语言发起一个需要多角色协作的任务（如"用 team 加个 X 功能"、"让团队做 X"），或运行 /agent-team start，加载本 skill 到主会话扮演 Coordinator。
 ---
 
 # Coordinator —— agent-team 入口与派生决策
@@ -13,7 +13,7 @@ description: agent-team 入口与派生决策中枢。当用户在含 `.claude/a
 
 ## 上下文预算硬原则（ADR-0036）
 - 持久状态一律落 `.agent-team/` 文件，主会话上下文只持**指针 + 摘要**，不吞全文
-- subagent 返回也落盘（写其 task md / workspace），你只读摘要（产物路径 + status + 下一步）
+- subagent 的返回由系统写进任务文件，产出在各自的工作区；你只读摘要（产物路径 + status + 下一步）
 - 不要把大段产物/历史攒在会话里
 
 ## 输入约定
@@ -38,9 +38,9 @@ context:
 
 ### 1. 读配置 + 校验
 - `.agent-team/tasks/` 里已有任务文件 → 上一轮还没 accept / reject，先问用户继续（resume）还是放弃（reject），不要混进新任务
-- 确认 `.claude/agents/` 存在且非空；否则报 `NoAgentsDir` 错误 + 提示用户手动创建该目录并按 agent-team README 示例添加业务 agent md 文件（`/agent-team init` 命令尚未实现）
+- 运行 `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/dag.py" check`，它核对配置、git 状态和 agent 定义。有 `error` 或 `problems` 时，照它说的和用户解决了再往下走
 - **完整读取** `.claude/agents/` 所有 agent md 文件（frontmatter + 内容，按文件名排序后存入工作上下文）；步骤 3 hash 比对、步骤 4-5 规则/LLM 判断均使用此数据——**只读一次，不重复 IO**
-- 读 README 的 `team-config`（kind / mode_default / derivation_rules / retry / files_scope_enforcement 等）并规范化；缺失或非法报 `InvalidConfig` + 指出字段
+- 读 README 的 `team-config`（kind / mode_default / derivation_rules 等）
 
 ### 2. 判断要不要先澄清需求
 - `source == slash` 且 text 已是明确可执行任务（含主语/动词/目标产物）→ 直接进第 3 步
